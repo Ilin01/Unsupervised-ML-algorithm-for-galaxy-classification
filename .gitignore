@@ -1,2 +1,20 @@
 __pycache__/
 *.pyc
+
+# Generated pipeline outputs and local data (never commit)
+model_*/
+fitted_model/
+predictions/
+patches/
+_work_*/
+temp_*.npz
+*.npy
+*.npz
+*.joblib
+*.fits
+*.csv
+*.log
+*.out
+*.err
+*.orig
+*.bak

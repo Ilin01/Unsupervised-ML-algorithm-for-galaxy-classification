@@ -25,45 +25,70 @@ catalogue selection cuts. All of the actual work is done by
 Edit the values below and run:  python ml_script.py
 """
 import os
+
+# --- BLAS / OpenMP thread caps (must come before numpy/scipy/sklearn are imported) ---
+# On many-core nodes (e.g. 256 cores) OpenBLAS and the OpenMP pools inside
+# scikit-learn otherwise start one thread per core. That is more than the
+# thread count OpenBLAS was compiled for, which crashes Stage 6 with
+# "BLAS : Bad memory unallocation!" / "double free or corruption".
+# setdefault: a value exported in the Slurm job script takes precedence.
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+             "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+os.environ.setdefault("OPENBLAS_VERBOSE", "0")
+del _var
+
 from gal_clustering import run_classify
+
+import numpy as np
+
 
 # Model / run identifier. Used to name the output directory (model_<run_number>)
 # and to tag log messages and output files, so several runs can coexist.
-run_number = '1'
+run_number = '54'
 
 # Paths to main, model, and cutout directories
-path_main_dir = '/.../EuclidML/'
+path_main_dir = '/path/to/output_dir/'
 # All outputs of this run (patches, feature vectors, plots, montages) go here.
 path_model_dir = os.path.join(path_main_dir, f'model_{run_number}/')
+
 # Directory holding the image cutouts. Each object is one .npy file containing a
 # stacked array of shape (n_bands, height, width). Files are looked up either as
 # <path_data_dir>/tile_<tile_index>/<object_id>.npy or <path_data_dir>/<object_id>.npy.
-path_data_dir = '/.../npy_stacked_z15M9_5_5/'
+path_data_dir = '/path/to/cutouts/'
 
 # Pipeline hyperparameters
 patch_size = 4          # Half-width of patch in pixels (patches are 2*patch_size x 2*patch_size)
 patch_step = 4          # Step size between patches in pixels (patch_step < 2*patch_size => overlapping patches)
 radial_width = 1        # Radial bin width for 2D FFT power spectrum
-nr_hac_clusters = 1500  # Number of HAC codebook clusters (size of the "visual word" vocabulary)
+nr_hac_clusters = 3000  # Number of HAC codebook clusters (size of the "visual word" vocabulary)
 CPUs = None             # Number of CPU cores to use (Set to None or 'all' to use all available cores)
+montage_max_workers = 24  # Upper limit on worker processes while drawing the montages (Stage 7)
+measure_ram = True     # True: log RAM of the main process + workers after each stage, with a summary table at the end
 
 # --- Band & Imaging Configuration ---
 # All bands present in the .npy file stacked array (ordered from shortest to longest wavelength)
-available_bands = ['u', 'g', 'r', 'i', 'z','y']
+available_bands = ['VIS', 'Y', 'J', 'H']
 
 # Specific subset of bands you want the ML model to ingest and extract patches from (must be >= 2)
-selected_bands_ml = ['u', 'g', 'r', 'i', 'z']
+selected_bands_ml = ['VIS', 'Y', 'J','H']
 
-# 3 bands chosen for the RGB Lupton montage (must be exactly 3 from available_bands ordered from the longest to the shortest wavelength)
+# 3 bands chosen for the RGB Lupton montage (must be exactly 3 from available_bands ordered from the longest to shortest wavelengths)
 # i.e. the first band is shown as red, the second as green and the third as blue.
 bands_rgb_imaging = ['H', 'J', 'Y']
 
 # Specific band chosen for the monochrome image montage
-monochrome_band = 'g'
+monochrome_band = 'VIS'
 # ------------------------------------
 
-# Path to input catalogue (.csv or .npz extension is detected automatically)
-catalog_path = '/.../Q1_sample_photoz_15_stellarmass_9_5.npz'
+# Input catalogue(s). Any of:
+#   - one .npz (or .csv) file:        '/path/cat.npz'
+#   - several .npz files:             ['/path/cat_a.npz', '/path/cat_b.npz']
+#   - a glob pattern:                 '/path/cats/DR1_*.npz'
+#   - a directory (all .npz inside):  '/path/cats/'
+# Files are read and filtered one at a time; with several files, a galaxy that
+# appears in more than one file is kept once.
+catalog_path = '/path/to/catalogue.npz'
 
 # Catalogue column definitions
 id_col = 'object_id'                        # The ID column (must match the .npy file names)
@@ -72,13 +97,28 @@ mass_col = 'phz_pp_median_stellarmass'      # The stellar mass column name
 z_col = 'phz_pp_median_redshift'            # The redshift column name
 quality_flag_col = 'flag_resolved'          # The quality flag column name ( Set to None if your catalogue does not contain a quality/star-galaxy flag)
 quality_flag_val = 'yes'                    # The value of the quality flag column name (rows with any other value are dropped)
+ra_col = 'right_ascension'                   # The Right Ascension column (degrees); only used by mode = 'train_and_predict'
 
 # Physical parameter selection cuts (set any bound to None to disable)
 # Mass cuts are inclusive on both ends; the redshift cut is z_min <= z < z_max.
-mass_min = 9.5
+mass_min = 10.5
 mass_max = None
 z_min = 0.0
 z_max = 0.5
+
+# --- Run mode ---
+# 'full'              : cluster every selected galaxy (Stages 0-7), as before.
+# 'train_and_predict' : fit the model on a random sample of `train_subset_size`
+#                       galaxies drawn from ALL selected galaxies of all catalogue
+#                       files, save it in <path_model_dir>/fitted_model/, then
+#                       label every selected galaxy in RA batches, one output file
+#                       per batch in <path_model_dir>/predictions/.
+mode = 'full'
+train_subset_size = 1_000_000   # train_and_predict: galaxies in the training sample (must be > 500)
+subset_seed = 42                # train_and_predict: seed of the training sample
+ra_step_deg = 10.0              # train_and_predict: width of each RA slice in degrees
+max_batch_galaxies = 500_000    # train_and_predict: larger RA slices are split into parts of at most this many galaxies
+train_montages = True           # train_and_predict: also draw Stage 7 montages for the training sample
 
 # Run classification pipeline
 # (The __main__ guard is required because the pipeline uses multiprocessing:
@@ -107,5 +147,14 @@ if __name__ == '__main__':
         mass_min=mass_min,
         mass_max=mass_max,
         z_min=z_min,
-        z_max=z_max
+        z_max=z_max,
+        montage_max_workers=montage_max_workers,
+        measure_ram=measure_ram,
+        mode=mode,
+        ra_col=ra_col,
+        train_subset_size=train_subset_size,
+        subset_seed=subset_seed,
+        ra_step_deg=ra_step_deg,
+        max_batch_galaxies=max_batch_galaxies,
+        train_montages=train_montages
     )

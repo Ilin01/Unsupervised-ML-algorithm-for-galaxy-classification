@@ -1,67 +1,176 @@
-"""
-Stage 4 of the pipeline: build the "visual word" vocabulary of patch types.
-
-The 50,000 K-Means nodes are grouped into ``nr_hac_clusters`` clusters with
-hierarchical agglomerative clustering (Ward linkage, sklearn's default). Every
-patch is then labelled with the HAC cluster of its nearest node. These labels
-are the "visual words" used to describe each galaxy in the next stage.
-"""
+import gc
 import numpy as np
-from tqdm import tqdm
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from sklearn.cluster import AgglomerativeClustering
+from sklearn.neighbors import kneighbors_graph
 from sklearn.metrics import pairwise_distances_argmin
+from tqdm import tqdm
+from scipy.spatial import cKDTree
 
-def agg_model(run_number, threads, nr_hac_clusters, nodes, scaled_samples, samples_ids):
-    """Cluster the codebook nodes with HAC and label every patch.
 
-    Parameters
-    ----------
-    run_number : int or str
-        Run identifier, used in log messages only.
-    threads : int
-        Not used here (kept for a uniform stage signature).
-    nr_hac_clusters : int
-        Number of HAC clusters, i.e. the vocabulary size.
-    nodes : ndarray, shape (n_nodes, n_features)
-        K-Means codebook centroids.
-    scaled_samples : ndarray, shape (n_patches, n_features)
-        Standardised patch features, in the same space as ``nodes``.
-    samples_ids : ndarray
-        Not used here.
+def _build_knn_connectivity(indices, n_nodes, k):
+    """Slice a symmetric sparse k-NN connectivity matrix from precomputed neighbor indices."""
+    max_k = indices.shape[1]
+    if k < max_k:
+        sub_indices = indices[:, :k].ravel()
+    else:
+        sub_indices = indices.ravel()
 
-    Returns
-    -------
-    clust1_labels : ndarray of int32, shape (n_patches,)
-        Visual-word label of every patch.
-    n_clusters : int
-        Number of HAC clusters actually produced.
+    indptr = np.arange(0, (n_nodes + 1) * k, k, dtype=np.int64)
+    data = np.ones(n_nodes * k, dtype=np.float32)
+    conn = csr_matrix((data, sub_indices, indptr), shape=(n_nodes, n_nodes))
+    return 0.5 * (conn + conn.T)
+
+
+def _compute_wcss(nodes, labels, n_clusters):
+    """Compute exact Within-Cluster Sum of Squares (Ward's objective)."""
+    X = np.asarray(nodes, dtype=np.float64)
+    counts = np.bincount(labels, minlength=n_clusters)
+    centroids = np.zeros((n_clusters, X.shape[1]), dtype=np.float64)
+    np.add.at(centroids, labels, X)
+    valid = counts > 0
+    centroids[valid] /= counts[valid, None]
+    diff = X - centroids[labels]
+    return float(np.einsum("ij,ij->", diff, diff))
+
+
+def select_optimal_knn_ward(
+    nodes,
+    nr_hac_clusters,
+    threads,
+    k_candidates=(10, 15, 20, 30, 40, 50, 75, 100),
+    min_giant_comp_frac=0.999,
+    wcss_tol=0.01,
+):
+    """Find the smallest n_neighbors that keeps the graph connected and converges in Ward WCSS."""
+    n_nodes = len(nodes)
+    candidates = sorted(set(k for k in k_candidates if 1 <= k < n_nodes))
+    max_k = candidates[-1]
+
+    # 1. Run nearest-neighbor search ONCE at max_k, sorted by distance per row
+    print(f"Building base {max_k}-NN distance graph to evaluate k={candidates}...")
+    dist_graph = kneighbors_graph(
+        nodes,
+        n_neighbors=max_k,
+        mode="distance",
+        include_self=False,
+        n_jobs=threads,
+    )
+    raw_indices = dist_graph.indices.reshape(n_nodes, max_k)
+    raw_dists = dist_graph.data.reshape(n_nodes, max_k)
+    order = np.argsort(raw_dists, axis=1)
+    sorted_indices = np.take_along_axis(raw_indices, order, axis=1)
+    del dist_graph, raw_indices, raw_dists, order
+
+    # 2. Fast connectivity scan across all candidates
+    conn_results = []
+    for k in candidates:
+        conn = _build_knn_connectivity(sorted_indices, n_nodes, k)
+        n_comp, comp_labels = connected_components(conn, directed=False)
+        giant_frac = float(np.bincount(comp_labels).max() / n_nodes)
+        conn_results.append((k, n_comp, giant_frac))
+        del conn, comp_labels
+        print(f"  k={k:3d} -> connected_components={n_comp}, giant_component={giant_frac * 100:.3f}%")
+
+    # Pick the smallest k with a single component (or >= min_giant_comp_frac if extreme outliers exist)
+    valid_k = [k for k, n_comp, frac in conn_results if n_comp == 1]
+    if not valid_k:
+        valid_k = [k for k, n_comp, frac in conn_results if frac >= min_giant_comp_frac]
+    start_k = valid_k[0] if valid_k else candidates[-1]
+
+    start_idx = candidates.index(start_k)
+    search_list = candidates[start_idx:]
+    print(f"Connectivity threshold reached at k={start_k}. Checking Ward WCSS convergence...")
+
+    # 3. Fit Ward HAC starting at start_k and stop once WCSS improvement plateaus
+    best_k = start_k
+    best_n_clusters = None
+    best_labels = None
+    prev_wcss = None
+
+    for k in search_list:
+        conn = _build_knn_connectivity(sorted_indices, n_nodes, k)
+        clusterer = AgglomerativeClustering(
+            n_clusters=nr_hac_clusters,
+            linkage="ward",
+            connectivity=conn,
+        )
+        labels = clusterer.fit_predict(nodes)
+        n_clusters = clusterer.n_clusters_
+        # The fitted model keeps the whole merge tree and the connectivity
+        # graph; only the labels are needed, so drop both before the next fit.
+        del clusterer, conn
+        gc.collect()
+        wcss = _compute_wcss(nodes, labels, n_clusters)
+
+        if prev_wcss is None:
+            print(f"  k={k:3d} -> Ward WCSS={wcss:.2f} (baseline)")
+            best_k, best_n_clusters, best_labels, prev_wcss = k, n_clusters, labels, wcss
+        else:
+            rel_gain = (prev_wcss - wcss) / prev_wcss
+            print(f"  k={k:3d} -> Ward WCSS={wcss:.2f} (improvement: {rel_gain * 100:.2f}%)")
+            if rel_gain >= wcss_tol:
+                best_k, best_n_clusters, best_labels, prev_wcss = k, n_clusters, labels, wcss
+            else:
+                print(f"Ward objective converged (< {wcss_tol * 100:.1f}% gain). Selecting k={best_k}.")
+                break
+
+    return best_k, best_labels, best_n_clusters
+
+
+def agg_model(run_number, threads, nr_hac_clusters, nodes, scaled_samples, samples_ids, n_neighbors="auto",
+              save_params_path=None):
+    """HAC of the codebook nodes, then label every patch by its nearest node.
+
+    If ``save_params_path`` is given, the visual word of every node is saved there.
     """
+    print(f"model {run_number}: CONSTRAINED AGG CLUSTERING HAS STARTED ({len(nodes)} nodes)")
 
-    print(f'model {run_number}: AGG CLUSTERING HAS STARTED')
+    # 1. Cluster codebook nodes into visual words (auto-tuning n_neighbors if requested)
+    if n_neighbors == "auto" or n_neighbors is None:
+        best_k, node_labels, n_clusters = select_optimal_knn_ward(
+            nodes=nodes,
+            nr_hac_clusters=nr_hac_clusters,
+            threads=threads,
+        )
+        print(f"model {run_number}: Optimal n_neighbors={best_k} selected.")
+    else:
+        connectivity = kneighbors_graph(
+            nodes,
+            n_neighbors=int(n_neighbors),
+            include_self=False,
+            n_jobs=threads,
+        )
+        connectivity = 0.5 * (connectivity + connectivity.T)
+        clusterer = AgglomerativeClustering(
+            n_clusters=nr_hac_clusters,
+            linkage="ward",
+            connectivity=connectivity,
+        )
+        node_labels = clusterer.fit_predict(nodes)
+        n_clusters = clusterer.n_clusters_
+        del clusterer, connectivity
 
-    # Ward HAC needs O(n^2) memory in the number of nodes.
-    if len(nodes) > 50000:
-        print(f"WARNING: You are passing {len(nodes)} nodes to HAC. Keep an eye on system memory.")
+    gc.collect()
 
-    # 1. Cluster the 50,000 nodes into a smaller, cleaner set of morphological "words"
-    clusterer = AgglomerativeClustering(n_clusters=nr_hac_clusters)
-    node_labels = clusterer.fit_predict(nodes)
+    if save_params_path is not None:
+        np.savez(save_params_path, node_labels=node_labels, n_clusters=int(n_clusters))
 
-    # 2. Predict labels for the original dataset
+    # 2. Assign every patch to the cluster of its nearest node using multi-core cKDTree
     clust1_labels = np.empty(len(scaled_samples), dtype=np.int32)
-    # Process patches in batches so the patch-to-node distance matrix
-    # (batch_size x n_nodes) stays a manageable size.
-    batch_size = 100000 
-    
+    batch_size = 1_000_000
+    nodes_f32 = np.asarray(nodes, dtype=np.float32)
+    tree = cKDTree(nodes_f32)
+
     for i in tqdm(range(0, len(scaled_samples), batch_size), desc="Assigning Labels"):
-        batch = scaled_samples[i : i + batch_size]
-        
-        # Find the index of the closest node for each patch in the batch
-        closest_node_indices = pairwise_distances_argmin(batch, nodes)
-        
-        # Map that node index to the overarching HAC label
-        clust1_labels[i : i + batch_size] = node_labels[closest_node_indices]
+        batch = np.asarray(scaled_samples[i : i + batch_size], dtype=np.float32)
+        closest_node_indices = tree.query(batch, k=1, workers=-1)[1]
+        clust1_labels[i : i + batch_size] = node_labels[closest_node_indices.ravel()]
+        del batch, closest_node_indices
 
-    print(f'model {run_number}: AGG CLUSTERING HAS FINISHED')
+    del tree, nodes_f32, node_labels
+    gc.collect()
 
-    return clust1_labels, clusterer.n_clusters_
+    print(f"model {run_number}: CONSTRAINED AGG CLUSTERING HAS FINISHED")
+    return clust1_labels, n_clusters

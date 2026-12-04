@@ -1,0 +1,302 @@
+"""
+Prediction for ``mode='train_and_predict'``: label every selected galaxy with
+the model fitted on the training sample, in batches of Right Ascension.
+
+The fitted model is the set of files that Stages 2-6 write into
+``<path_model_dir>/fitted_model/`` during training. Each new galaxy goes
+through the same steps, with the same float32/float64 operations, as during
+training:
+
+    patches -> standardise + PCA -> standardise -> nearest codebook node
+    -> visual word -> word counts -> TF-IDF -> SVD -> L2 norm -> K-Means label
+
+The sky is cut into RA slices of ``ra_step_deg`` degrees, ``[low, high)``,
+with the last slice closed ``[low, ra_max]``. Empty slices are skipped and a
+slice with more than ``max_batch_galaxies`` galaxies is split into parts.
+Galaxies without a finite RA form one extra batch at the end. Every batch is
+written to its own file in ``<path_model_dir>/predictions/``; the batches are
+never joined into one file. A batch whose file already exists is skipped, so
+an interrupted run can simply be started again.
+"""
+import gc
+import glob
+import hashlib
+import json
+import os
+import shutil
+
+import joblib
+import numpy as np
+import pandas as pd
+from scipy.spatial import cKDTree
+from sklearn.feature_extraction.text import TfidfTransformer
+from sklearn.preprocessing import Normalizer
+
+from patch_extr import patch_extractionn
+from create_final_features import count_visual_words
+from create_kmeans_model import compute_fast_per_sample_silhouette
+
+FITTED_FILES = ('stage2_pca.npz', 'stage3_codebook.npz', 'stage4_words.npz',
+                'stage5_tfidf.npz', 'stage6_svd_kmeans.npz', 'stage6_kmeans.joblib')
+PLAN_FILE = 'PREDICTION_PLAN.json'
+
+
+class FittedModel:
+    """Everything needed to label new galaxies, loaded from ``fitted_dir``."""
+
+    def __init__(self, fitted_dir):
+        missing = [f for f in FITTED_FILES if not os.path.exists(os.path.join(fitted_dir, f))]
+        if missing:
+            raise FileNotFoundError(f"Fitted model incomplete in {fitted_dir}; missing {missing}.")
+
+        def load(name):
+            with np.load(os.path.join(fitted_dir, name)) as d:
+                return {k: d[k] for k in d.files}
+
+        pca = load('stage2_pca.npz')
+        self.proj_matrix, self.proj_offset = pca['proj_matrix'], pca['proj_offset']
+        code = load('stage3_codebook.npz')
+        self.std_mean, self.std_scale = code['std_mean'], code['std_scale']
+        # Same tree as the training label assignment (float32 nodes).
+        self.tree = cKDTree(np.asarray(code['nodes'], dtype=np.float32))
+        self.node_labels = load('stage4_words.npz')['node_labels']
+        tf = load('stage5_tfidf.npz')
+        self.n_words = int(tf['n_words'])
+        self.tfidf = TfidfTransformer(norm='l2', sublinear_tf=True)
+        self.tfidf.idf_ = tf['idf']
+        self.tfidf.n_features_in_ = self.n_words
+        svd = load('stage6_svd_kmeans.npz')
+        self.svd_components = svd['svd_components']
+        self.sil_centroids = svd['sil_centroids']
+        self.kmeans = joblib.load(os.path.join(fitted_dir, 'stage6_kmeans.joblib'))
+
+        # Fingerprint of the fitted model, so predictions from another model
+        # are never mixed with these.
+        h = hashlib.sha256()
+        for name in FITTED_FILES:
+            with open(os.path.join(fitted_dir, name), 'rb') as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    h.update(block)
+        self.fingerprint = h.hexdigest()
+
+    def patch_words(self, samples):
+        """Visual word of every patch row (float32 patch features in)."""
+        x = samples @ self.proj_matrix          # Stage 2: standardise + PCA (folded)
+        x -= self.proj_offset
+        x -= self.std_mean                      # Stage 3: re-standardise
+        x /= self.std_scale
+        nearest = self.tree.query(x, k=1, workers=-1)[1].ravel()   # Stage 4
+        del x
+        return self.node_labels[nearest].astype(np.int32, copy=False)
+
+    def galaxy_labels(self, samples_ids, words, block_rows=20_000):
+        """K-Means label and silhouette of every galaxy (Stages 5-6)."""
+        counts, object_ids = count_visual_words(samples_ids, words, self.n_words)
+        tfidf_csr = self.tfidf.transform(counts, copy=False)
+        del counts
+
+        # Same dense float32 product as the training projection.
+        x_comp = np.empty((tfidf_csr.shape[0], self.svd_components.shape[1]), dtype=np.float32)
+        for start in range(0, tfidf_csr.shape[0], block_rows):
+            dense = tfidf_csr[start:start + block_rows].toarray().astype(np.float32, copy=False)
+            x_comp[start:start + block_rows] = dense @ self.svd_components
+            del dense
+        del tfidf_csr
+
+        x_comp = Normalizer(norm='l2', copy=False).fit_transform(x_comp).astype(np.float32, copy=False)
+        labels = self.kmeans.predict(x_comp).astype(np.int32, copy=False)
+        sil = compute_fast_per_sample_silhouette(x_comp, labels, centroids=self.sil_centroids)
+        del x_comp
+        return object_ids, labels, sil.astype(np.float32, copy=False)
+
+
+def plan_ra_batches(ra, ra_step_deg, max_batch_galaxies):
+    """Split galaxies into RA batches.
+
+    Returns a list of dicts with ``slice``, ``part``, ``ra_low``, ``ra_high``
+    and ``rows`` (positions into ``ra``).
+    """
+    ra = np.asarray(ra, dtype=np.float64)
+    finite = np.flatnonzero(np.isfinite(ra))
+    order = finite[np.argsort(ra[finite], kind='stable')]
+    ra_sorted = ra[order]
+
+    def split(rows):
+        if max_batch_galaxies is None or len(rows) <= max_batch_galaxies:
+            return [rows]
+        return np.array_split(rows, int(np.ceil(len(rows) / max_batch_galaxies)))
+
+    batches = []
+    if len(order):
+        ra_min, ra_max = float(ra_sorted[0]), float(ra_sorted[-1])
+        n_slices = max(1, int(np.ceil((ra_max - ra_min) / ra_step_deg)))
+        edges = ra_min + ra_step_deg * np.arange(n_slices + 1)
+        for s in range(n_slices):
+            last = s == n_slices - 1
+            low, high = float(edges[s]), (ra_max if last else float(edges[s + 1]))
+            start = np.searchsorted(ra_sorted, low, side='left')
+            end = len(ra_sorted) if last else np.searchsorted(ra_sorted, high, side='left')
+            if end <= start:
+                continue  # empty slice
+            for p, rows in enumerate(split(order[start:end])):
+                batches.append({'slice': s, 'part': p, 'ra_low': low, 'ra_high': high, 'rows': rows})
+
+    no_ra = np.flatnonzero(~np.isfinite(ra))
+    if len(no_ra):
+        for p, rows in enumerate(split(no_ra)):
+            batches.append({'slice': None, 'part': p, 'ra_low': np.nan, 'ra_high': np.nan, 'rows': rows})
+    return batches
+
+
+def _batch_name(run_number, b):
+    if b['slice'] is None:
+        return f"predictions_model_{run_number}_RA_nonfinite_part{b['part']:03d}.npz"
+    return (f"predictions_model_{run_number}_batch{b['slice']:04d}_part{b['part']:03d}"
+            f"_RA_{b['ra_low']:07.3f}_to_{b['ra_high']:07.3f}.npz")
+
+
+def _check_plan(pred_dir, plan):
+    """Refuse to mix batch files from a different model or batch layout."""
+    path = os.path.join(pred_dir, PLAN_FILE)
+    existing = glob.glob(os.path.join(pred_dir, 'predictions_model_*.npz'))
+    if os.path.exists(path):
+        with open(path) as f:
+            old = json.load(f)
+        if old != plan and existing:
+            raise RuntimeError(
+                f"{pred_dir} holds predictions from a different fitted model or batch layout "
+                f"(changed: {[k for k in plan if old.get(k) != plan[k]]}). "
+                "Move or delete that folder, then run again.")
+    elif existing:
+        raise RuntimeError(f"{pred_dir} holds prediction files of unknown origin. Move or delete them, then run again.")
+    with open(path + '.tmp', 'w') as f:
+        json.dump(plan, f, indent=2)
+    os.replace(path + '.tmp', path)
+
+
+def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, window_size,
+                          radial_width, patch_step, path_data_dir, ml_band_indices,
+                          ra_step_deg=10.0, max_batch_galaxies=500_000, mem=None):
+    """Label every galaxy of ``index`` (from ``build_catalogue_index``) batch by batch.
+
+    Writes one ``.npz`` per batch and a ``predictions_manifest_model_<run>.csv``
+    listing all batches, into ``<path_model_dir>/predictions/``. Returns the
+    manifest path.
+    """
+    fitted_dir = os.path.join(path_model_dir, 'fitted_model')
+    pred_dir = os.path.join(path_model_dir, 'predictions')
+    os.makedirs(pred_dir, exist_ok=True)
+
+    model = FittedModel(fitted_dir)
+    batches = plan_ra_batches(index['RA'].to_numpy(), ra_step_deg, max_batch_galaxies)
+    ids_hash = hashlib.sha256(np.sort(index['object_id'].to_numpy()).tobytes()).hexdigest()
+    _check_plan(pred_dir, {
+        'model_fingerprint': model.fingerprint,
+        'catalog_files': files,
+        'object_ids_sha256': ids_hash,
+        'ra_step_deg': float(ra_step_deg),
+        'max_batch_galaxies': None if max_batch_galaxies is None else int(max_batch_galaxies),
+        'patch_size': int(window_size), 'patch_step': float(patch_step), 'radial_width': float(radial_width),
+        'ml_band_indices': [int(b) for b in ml_band_indices],
+        'path_data_dir': os.path.abspath(path_data_dir),
+    })
+
+    has_tile = 'tile_index' in index.columns
+    keep_cols = [c for c in index.columns if c != 'object_id']
+    manifest_path = os.path.join(pred_dir, f'predictions_manifest_model_{run_number}.csv')
+    manifest = []
+    last_slice = max((b['slice'] for b in batches if b['slice'] is not None), default=None)
+    print(f"model {run_number}: PREDICTING {len(index)} galaxies in {len(batches)} RA batches "
+          f"(step {ra_step_deg} deg, at most {max_batch_galaxies} galaxies per batch)")
+
+    for k, b in enumerate(batches, 1):
+        name = _batch_name(run_number, b)
+        out_path = os.path.join(pred_dir, name)
+        label = (f"batch {k}/{len(batches)}: RA nonfinite part {b['part']}" if b['slice'] is None else
+                 f"batch {k}/{len(batches)}: RA [{b['ra_low']:.3f}, {b['ra_high']:.3f}"
+                 f"{']' if b['slice'] == last_slice else ')'} part {b['part']}")
+        row = {'batch': k, 'slice': b['slice'], 'part': b['part'], 'ra_low': b['ra_low'],
+               'ra_high': b['ra_high'], 'n_galaxies': len(b['rows']), 'file': name}
+
+        if os.path.exists(out_path):
+            with np.load(out_path, allow_pickle=True) as d:
+                row['n_predicted'] = int(d['labels'].shape[0])
+            print(f"model {run_number}: {label}: already done, skipping")
+            manifest.append(row)
+            continue
+
+        print(f"model {run_number}: {label}: {len(b['rows'])} galaxies")
+        batch = index.iloc[b['rows']]
+        if has_tile:
+            # Galaxies of the same tile next to each other: fewer directory switches.
+            batch = batch.sort_values(['tile_index', 'object_id'], kind='stable')
+        batch = batch.reset_index(drop=True)
+
+        # Patches of this batch only, in a scratch folder removed afterwards.
+        work_dir = os.path.join(pred_dir, f'_work_{os.path.splitext(name)[0]}')
+        patch_extractionn(
+            path_model_dir=work_dir, threads=threads, window_size=window_size,
+            radial_width=radial_width, patch_step=patch_step, object_catalogue=batch,
+            path_data_dir=path_data_dir, ml_band_indices=ml_band_indices,
+            id_col='object_id', tile_col='tile_index' if has_tile else None)
+
+        ids_parts, word_parts, bad = [], [], []
+        patch_dir = os.path.join(work_dir, 'patches')
+        for s_file, i_file in zip(sorted(glob.glob(os.path.join(patch_dir, 'samples_chunk_*.npy'))),
+                                  sorted(glob.glob(os.path.join(patch_dir, 'samples_object_id_chunk_*.npy')))):
+            samples = np.load(s_file)
+            if samples.dtype != np.float32:
+                samples = samples.astype(np.float32)
+            ids = np.load(i_file)
+            finite = np.isfinite(samples).all(axis=1)
+            if not finite.all():
+                bad.append(np.unique(ids[~finite]))
+            ids_parts.append(ids)
+            word_parts.append(model.patch_words(samples))
+            del samples, ids, finite
+
+        n_bad = 0
+        have_patches = bool(ids_parts)
+        if have_patches:
+            samples_ids = np.concatenate(ids_parts)
+            words = np.concatenate(word_parts)
+            del ids_parts, word_parts
+            if bad:
+                # A galaxy with any non-finite patch is left out (training would stop on it).
+                bad = np.unique(np.concatenate(bad))
+                n_bad = len(bad)
+                keep = ~np.isin(samples_ids, bad)
+                samples_ids, words = samples_ids[keep], words[keep]
+                del keep
+                print(f"WARNING: {n_bad} galaxies in this batch have non-finite patch features and were left out.")
+
+        if not have_patches or len(samples_ids) == 0:
+            object_ids = np.empty(0, dtype=index['object_id'].dtype)
+            labels = np.empty(0, dtype=np.int32)
+            sil = np.empty(0, dtype=np.float32)
+        else:
+            object_ids, labels, sil = model.galaxy_labels(samples_ids, words)
+            del samples_ids, words
+
+        pred = pd.DataFrame({'object_id': object_ids, 'labels': labels, 'silhouette_score': sil})
+        pred = pred.merge(batch, on='object_id', how='left')
+        tmp_path = out_path[:-4] + '.tmp.npz'
+        np.savez(tmp_path, **{c: pred[c].to_numpy() for c in ['object_id', 'labels', 'silhouette_score'] + keep_cols})
+        os.replace(tmp_path, out_path)
+        row['n_predicted'] = len(pred)
+        row['n_nonfinite_dropped'] = n_bad
+        manifest.append(row)
+        print(f"model {run_number}: {label}: {len(pred)} galaxies labelled -> {name}")
+
+        shutil.rmtree(work_dir, ignore_errors=True)
+        del batch, pred, object_ids, labels, sil
+        gc.collect()
+        if mem:
+            mem.log(label)
+
+        # Keep the manifest current, so it is useful even if the run stops.
+        pd.DataFrame(manifest).to_csv(manifest_path, index=False)
+
+    pd.DataFrame(manifest).to_csv(manifest_path, index=False)
+    print(f"model {run_number}: PREDICTION FINISHED. Manifest: {manifest_path}")
+    return manifest_path

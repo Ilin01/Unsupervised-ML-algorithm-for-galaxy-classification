@@ -4,55 +4,39 @@ Stage 2 of the pipeline: build the initial patch feature matrix.
 Loads every ``samples_chunk_XXX.npy`` written by the patch extractor into one
 array, z-scores each feature, and reduces the dimensionality with PCA, keeping
 the components that explain 95% of the variance.
-
-The patch matrix can have hundreds of millions of rows, so both the
-standardisation and the PCA are implemented here as chunked, in-place / low
-memory versions of the corresponding sklearn routines (which would otherwise
-create full float64 copies of the data).
 """
 import os
 import glob
-import numpy as np
 import gc
+from concurrent.futures import ThreadPoolExecutor
+import numpy as np
 from tqdm import tqdm
 from sklearn.utils.extmath import svd_flip, stable_cumsum
 
-# Rows processed at a time by the chunked statistics/transform passes.
-# 2M rows x 50 features x float64 ~ 0.8 GB of temporary memory.
 CHUNK_ROWS = 2_000_000
 
 
 def standardize_inplace(X, chunk_rows=CHUNK_ROWS):
-    """Z-score each column of X in place, chunk by chunk.
-
-    Equivalent to sklearn's StandardScaler(copy=False).fit_transform(X)
-    (population variance, zero-variance columns left unscaled), but never
-    allocates more than one chunk of temporary memory. sklearn's version
-    builds a full float64 copy of X while computing the variance.
-    Statistics are accumulated in float64 with a two-pass algorithm.
-    """
+    """Z-score each column of X in place, chunk by chunk (used by Stage 3)."""
     n_samples, n_features = X.shape
 
-    # Pass 1: column means.
     total = np.zeros(n_features, dtype=np.float64)
     for i in range(0, n_samples, chunk_rows):
         total += X[i:i + chunk_rows].sum(axis=0, dtype=np.float64)
     mean = total / n_samples
 
-    # Pass 2: sum of squared deviations from the mean (numerically more stable
-    # than E[x^2] - E[x]^2). einsum('ij,ij->j') is a column-wise dot product.
     sq_dev = np.zeros(n_features, dtype=np.float64)
     for i in range(0, n_samples, chunk_rows):
-        d = X[i:i + chunk_rows].astype(np.float64) - mean
+        d = X[i:i + chunk_rows].astype(np.float64)
+        d -= mean  # in place: avoids a second float64 copy of the chunk
         sq_dev += np.einsum('ij,ij->j', d, d)
+        del d
     var = sq_dev / n_samples
 
-    # Same rule as sklearn's _handle_zeros_in_scale: don't divide by ~0.
     scale = np.sqrt(var)
     eps = 10 * np.finfo(scale.dtype).eps
     scale[scale < eps] = 1.0
 
-    # Pass 3: transform in place, chunk by chunk.
     for i in range(0, n_samples, chunk_rows):
         X[i:i + chunk_rows] -= mean
         X[i:i + chunk_rows] /= scale
@@ -61,19 +45,9 @@ def standardize_inplace(X, chunk_rows=CHUNK_ROWS):
 
 
 def pca_chunked(X, n_components, chunk_rows=CHUNK_ROWS):
-    """PCA of a tall-skinny array without copying it.
-
-    Reproduces sklearn PCA's 'covariance_eigh' solver, which sklearn already
-    picks automatically for data with many more rows than columns: covariance
-    matrix -> eigendecomposition -> same sign convention -> same rule for
-    choosing the number of components from a variance fraction. The
-    covariance is accumulated chunk by chunk in float64, and the projection
-    is written chunk by chunk into a float32 output array.
-    """
+    """PCA of a tall-skinny array without copying it."""
     n_samples, n_features = X.shape
 
-    # One pass accumulating the column sums and the Gram matrix X^T X; the
-    # covariance follows from these without ever centring a copy of X.
     total = np.zeros(n_features, dtype=np.float64)
     gram = np.zeros((n_features, n_features), dtype=np.float64)
     for i in range(0, n_samples, chunk_rows):
@@ -82,23 +56,14 @@ def pca_chunked(X, n_components, chunk_rows=CHUNK_ROWS):
         gram += c.T @ c
     mean = total / n_samples
 
-    # Unbiased sample covariance: (X^T X - n * mean mean^T) / (n - 1).
     cov = (gram - n_samples * np.outer(mean, mean)) / (n_samples - 1)
-    # eigh returns eigenvalues in ascending order; flip to descending so the
-    # first component explains the most variance. Tiny negative eigenvalues
-    # from round-off are clipped to zero.
     eigenvals, eigenvecs = np.linalg.eigh(cov)
     eigenvals = eigenvals[::-1].copy()
     eigenvecs = eigenvecs[:, ::-1]
     eigenvals[eigenvals < 0.0] = 0.0
 
-    # Deterministic sign convention, identical to sklearn's, so results match
-    # sklearn PCA exactly (eigenvectors are only defined up to sign).
     _, components = svd_flip(None, eigenvecs.T.copy(), u_based_decision=False)
 
-    # n_components in (0, 1) is a target variance fraction: keep the smallest
-    # number of components whose cumulative explained variance exceeds it.
-    # Otherwise it is the number of components to keep.
     explained_variance_ratio = eigenvals / eigenvals.sum()
     if 0 < n_components < 1.0:
         ratio_cumsum = stable_cumsum(explained_variance_ratio)
@@ -109,8 +74,6 @@ def pca_chunked(X, n_components, chunk_rows=CHUNK_ROWS):
     components = components[:n_keep]
     explained_variance_ratio = explained_variance_ratio[:n_keep]
 
-    # Project (X - mean) onto the kept components, chunk by chunk, into a
-    # float32 output to halve the memory of the reduced data.
     out = np.empty((n_samples, n_keep), dtype=np.float32)
     for i in range(0, n_samples, chunk_rows):
         c = X[i:i + chunk_rows].astype(np.float64)
@@ -120,27 +83,14 @@ def pca_chunked(X, n_components, chunk_rows=CHUNK_ROWS):
     return out, n_keep, explained_variance_ratio
 
 
-def create_vect(run_number, path_model_dir):
-    """Load all patch chunks, standardise them and reduce them with PCA.
+def create_vect(run_number, path_model_dir, io_workers=1, save_params_path=None):
+    """Load all patch chunks, standardise and PCA-reduce in fused passes.
 
-    Parameters
-    ----------
-    run_number : int or str
-        Run identifier, used in log messages only.
-    path_model_dir : str
-        Run folder; chunk files are read from ``<path_model_dir>/patches``.
-
-    Returns
-    -------
-    samples_pca : ndarray of float32, shape (n_patches, n_components)
-        PCA-projected patch features (95% of the variance retained).
-    samples_ids : ndarray, shape (n_patches,)
-        Object ID of each patch row.
+    If ``save_params_path`` is given, the fitted standardisation + PCA
+    projection is saved there so new galaxies can be projected the same way.
     """
     print(f'model {run_number}: CREATION OF INITIAL FEATURE VECTOR ...')
 
-    # Sorted globbing keeps samples_chunk_XXX and samples_object_id_chunk_XXX
-    # aligned file-by-file (the extractor guarantees matching numbering).
     patch_dir = os.path.join(path_model_dir, 'patches')
     sample_files = sorted(glob.glob(os.path.join(patch_dir, 'samples_chunk_*.npy')))
     id_files = sorted(glob.glob(os.path.join(patch_dir, 'samples_object_id_chunk_*.npy')))
@@ -148,49 +98,119 @@ def create_vect(run_number, path_model_dir):
     if len(sample_files) == 0:
         raise FileNotFoundError(f"No chunk files found in {patch_dir}.")
 
-    # Read only the headers first so the full array can be allocated once,
-    # instead of holding every chunk plus a vstack copy at the same time.
+    # Read headers to pre-allocate output arrays and compute slice offsets
     shapes = [np.load(f, mmap_mode='r').shape for f in sample_files]
-    n_total = sum(s[0] for s in shapes)
+    offsets = np.cumsum([0] + [s[0] for s in shapes])
+    n_total = int(offsets[-1])
     n_features = shapes[0][1]
-    sample_dtype = np.load(sample_files[0], mmap_mode='r').dtype
     id_dtype = np.load(id_files[0], mmap_mode='r').dtype
 
-    samples = np.empty((n_total, n_features), dtype=sample_dtype)
+    # The buffer is a flat array so that it can be shrunk in place after the PCA
+    # projection overwrites it; `samples` is a 2-D view of it.
+    buf = np.empty(n_total * n_features, dtype=np.float32)
+    samples = buf.reshape(n_total, n_features)
     samples_ids = np.empty(n_total, dtype=id_dtype)
 
-    # Copy each chunk into its slice of the pre-allocated arrays.
-    pos = 0
-    for s_file, i_file in tqdm(zip(sample_files, id_files), total=len(sample_files), desc="Loading chunks"):
+    # Pass 1: Chunk loading + NaN check + Gram matrix accumulation
+    def _load_and_accumulate(task):
+        s_file, i_file, start, end = task
         chunk = np.load(s_file)
-        n = chunk.shape[0]
-        samples[pos:pos + n] = chunk
-        samples_ids[pos:pos + n] = np.load(i_file)
-        pos += n
-        del chunk
+        if chunk.dtype != np.float32:
+            chunk = chunk.astype(np.float32)
+
+        if not np.isfinite(chunk).all():
+            raise ValueError(f"Non-finite values found in {os.path.basename(s_file)}; PCA cannot be applied.")
+
+        samples[start:end] = chunk
+        samples_ids[start:end] = np.load(i_file)
+
+        # Accumulate float64 sum and Gram matrix in bounded sub-blocks
+        c_sum = np.zeros(n_features, dtype=np.float64)
+        c_gram = np.zeros((n_features, n_features), dtype=np.float64)
+        sub_block = 250_000
+        for j in range(0, len(chunk), sub_block):
+            sub = chunk[j:j + sub_block].astype(np.float64)
+            c_sum += sub.sum(axis=0)
+            c_gram += sub.T @ sub
+            del sub
+
+        return c_sum, c_gram
+
+    tasks = [
+        (s_file, i_file, int(offsets[k]), int(offsets[k + 1]))
+        for k, (s_file, i_file) in enumerate(zip(sample_files, id_files))
+    ]
+
+    total = np.zeros(n_features, dtype=np.float64)
+    gram = np.zeros((n_features, n_features), dtype=np.float64)
+
+    n_workers = max(1, min(int(io_workers), len(tasks), os.cpu_count() or 1))
+    if n_workers == 1:
+        for task in tqdm(tasks, desc="Loading & Accumulating"):
+            c_sum, c_gram = _load_and_accumulate(task)
+            total += c_sum
+            gram += c_gram
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for c_sum, c_gram in tqdm(pool.map(_load_and_accumulate, tasks), total=len(tasks), desc="Loading & Accumulating"):
+                total += c_sum
+                gram += c_gram
 
     print(f'model {run_number}: The number of patches extracted is: {len(samples_ids)}')
-    print(f'Original feature vector dimensionality: {samples.shape[1]}')
+    print(f'Original feature vector dimensionality: {n_features}')
+    print("Standardizing and applying PCA (fused correlation eigendecomposition)...")
 
-    # Standardisation works in place, so the data must be floating point.
-    # Then make sure there are no NaN/inf values (checked chunk by chunk to
-    # avoid allocating a full boolean array).
-    if not np.issubdtype(samples.dtype, np.floating):
-        samples = samples.astype(np.float64)
+    # Compute standardization parameters and standardized covariance (correlation) matrix
+    mean = total / n_total
+    cov_pop = (gram - n_total * np.outer(mean, mean)) / n_total
+    var = np.maximum(np.diag(cov_pop), 0.0)
+    scale = np.sqrt(var)
+    eps = 10 * np.finfo(np.float32).eps
+    scale[scale < eps] = 1.0
+
+    cov_standardized = (cov_pop * (n_total / max(n_total - 1, 1))) / np.outer(scale, scale)
+
+    eigenvals, eigenvecs = np.linalg.eigh(cov_standardized)
+    eigenvals = eigenvals[::-1].copy()
+    eigenvecs = eigenvecs[:, ::-1]
+    eigenvals[eigenvals < 0.0] = 0.0
+
+    _, components = svd_flip(None, eigenvecs.T.copy(), u_based_decision=False)
+
+    explained_ratio = eigenvals / eigenvals.sum()
+    ratio_cumsum = stable_cumsum(explained_ratio)
+    n_keep = int(np.searchsorted(ratio_cumsum, 0.95, side="right") + 1)
+
+    components = components[:n_keep]
+    explained_ratio = explained_ratio[:n_keep]
+
+    # Fold (x - mean) / scale directly into the float32 projection matrix:
+    # ((X - mean) / scale) @ W.T = X @ (W.T / scale) - ((mean / scale) @ W.T)
+    proj_matrix = np.ascontiguousarray(components.T / scale[:, None], dtype=np.float32)
+    proj_offset = np.ascontiguousarray((mean / scale) @ components.T, dtype=np.float32)
+
+    if save_params_path is not None:
+        np.savez(save_params_path, proj_matrix=proj_matrix, proj_offset=proj_offset,
+                 mean=mean, scale=scale, components=components, explained_ratio=explained_ratio)
+
+    # Pass 2: Single fast float32 BLAS sgemm projection
+    # The result is written back into the front of the same buffer, so the full
+    # input and output matrices never exist side by side. This is safe because
+    # n_keep <= n_features: each block is projected into a temporary first, and
+    # its output always ends at or before the first row not yet read.
+    n_keep = proj_matrix.shape[1]
     for i in range(0, n_total, CHUNK_ROWS):
-        if not np.isfinite(samples[i:i + CHUNK_ROWS]).all():
-            raise ValueError("Feature vector contains NaN or infinite values; PCA cannot be applied.")
+        block = samples[i:i + CHUNK_ROWS] @ proj_matrix
+        block -= proj_offset
+        buf[i * n_keep:(i + len(block)) * n_keep] = block.ravel()
+        del block
 
-    print("Standardizing features...")
-    # Z-score each feature so that power-spectrum bins and global morphology
-    # parameters (very different units/ranges) contribute equally to PCA.
-    standardize_inplace(samples)
-
-    print("Applying PCA to extract highest-dispersion features...")
-    samples_pca, n_keep, explained_ratio = pca_chunked(samples, n_components=0.95)
-    # Free the full-width matrix as soon as the projection exists.
+    # Drop the old 2-D view, then give the unused tail back to the OS.
+    # refcheck=False is safe: `samples` was the only view of `buf`.
     del samples
     gc.collect()
+    buf.resize(n_total * n_keep, refcheck=False)
+    samples_pca = buf.reshape(n_total, n_keep)
 
     print(f"PCA complete. Reduced to {n_keep} components capturing {np.sum(explained_ratio) * 100:.2f}% variance.")
     return samples_pca, samples_ids

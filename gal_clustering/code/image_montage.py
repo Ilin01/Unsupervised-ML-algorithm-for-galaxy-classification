@@ -20,6 +20,8 @@ Clusters are processed in parallel, one cluster per worker.
 import os
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use("Agg")  # no display; must be set before pyplot is imported
 import matplotlib.pyplot as plt
 from astropy.visualization import make_lupton_rgb
 from scipy.ndimage import gaussian_filter
@@ -181,12 +183,15 @@ def process_single_cluster(cluster_data, path_rgb, path_mono, path_unsharp_large
     save_and_clear(fig_ul, path_unsharp_large, "unsharp_large", title_text + " (Unsharp: Large Kernel 0.6x)")
     save_and_clear(fig_us, path_unsharp_small, "unsharp_small", title_text + " (Unsharp: Small Kernel 0.15x)")
 
-def image_montage(run_number, threads, path_data_dir, path_model_dir, obj_catalogue, rgb_band_indices, mono_band_index):
+def image_montage(run_number, threads, path_data_dir, path_model_dir, obj_catalogue, rgb_band_indices, mono_band_index, max_workers=24):
     """Write the montages of every cluster into ``montage_<run>_*`` folders
     inside ``path_model_dir``.
 
     ``obj_catalogue`` is the frame returned by ``kmeans_model`` (needs the
     ``labels``, ``object_id``, ``silhouette_score`` and ``tile_index`` columns).
+
+    At most ``min(threads, max_workers)`` worker processes are started, to
+    bound memory use and cutout I/O (``max_workers=None`` removes the cap).
     """
     print(f'model {run_number}: THE IMAGE MONTAGE IS BEING PRODUCED')
 
@@ -201,7 +206,11 @@ def image_montage(run_number, threads, path_data_dir, path_model_dir, obj_catalo
         os.makedirs(p, exist_ok=True)
 
     # One (cluster_id, members) task per cluster, processed in parallel.
-    grouped_clusters = list(obj_catalogue.groupby('labels'))
+    # Only the columns the workers use are sent, and groups are built one at a
+    # time as workers ask for them instead of all being copied up front.
+    needed = obj_catalogue[['labels', 'object_id', 'silhouette_score', 'tile_index']]
+    grouped_clusters = needed.groupby('labels')
+    n_clusters = grouped_clusters.ngroups
     worker_func = partial(
         process_single_cluster, 
         **paths, 
@@ -210,7 +219,11 @@ def image_montage(run_number, threads, path_data_dir, path_model_dir, obj_catalo
         mono_band_index=mono_band_index
     )
     
-    with Pool(threads) as pool:
-        list(tqdm(pool.imap_unordered(worker_func, grouped_clusters), total=len(grouped_clusters)))
+    n_workers = int(threads) if max_workers is None else min(int(threads), int(max_workers))
+    n_workers = max(1, min(n_workers, n_clusters))
+
+    with Pool(n_workers) as pool:
+        for _ in tqdm(pool.imap_unordered(worker_func, iter(grouped_clusters)), total=n_clusters):
+            pass
 
     print(f'model {run_number}: THE IMAGE MONTAGE IS FINISHED')
