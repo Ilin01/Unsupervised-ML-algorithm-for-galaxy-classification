@@ -73,14 +73,15 @@ Set `mode` in `ml_script.py`:
 | Setting | `mode = "full"` (default) | `mode = "train_and_predict"` |
 |---|---|---|
 | Galaxies used for fitting | every selected galaxy | a random sample of `train_subset_size` galaxies drawn from **all** selected galaxies of **all** input catalogues (`subset_seed`, default `42`) |
-| Output | `id_label_featureVect_model_<run>.npz` and montages in `<path_model_dir>` | fitted model in `<path_model_dir>/fitted_model/`, one prediction file per RA batch in `<path_model_dir>/predictions/` |
+| Galaxies labelled | every selected galaxy | every selected galaxy (training sample included), in RA batches |
+| Outputs | see [Outputs](#outputs) | see [Outputs](#outputs) |
 | Montages | all clusters | for the training sample, if `train_montages = True` |
 
 ### `mode = "train_and_predict"`
 
 1. **Training.** The selected galaxies of every catalogue are indexed (only ID, tile, RA and cut columns are read). `train_subset_size` of them (must be > 500) are drawn at random with `subset_seed`, and Stages 1–6 run on that sample exactly as in `full` mode. All fitted parameters (PCA projection, standardisation, K-Means codebook nodes, HAC word labels, TF-IDF weights, SVD components, final K-Means model and silhouette centroids) are saved in `fitted_model/`. A `TRAINING_DONE.json` marker records the settings and training IDs; rerunning with the same settings reuses the fitted model instead of training again.
 2. **RA-batched prediction.** All selected galaxies (training galaxies included) are sorted by `ra_col` and labelled in RA slices of `ra_step_deg` degrees (`[low, high)`, the last slice closed). Empty slices are skipped, and slices with more than `max_batch_galaxies` galaxies are split into parts. Each batch is processed in a temporary `_work_*` folder that is deleted afterwards, so disk and memory use stay bounded by the batch size.
-3. **Outputs.** One file per batch, e.g. `predictions/predictions_model_<run>_batch0003_part000_RA_030.000_to_040.000.npz`, containing `object_id`, `labels`, `silhouette_score`, `RA`, `catalog_file`, `catalog_row` (to find the galaxy in its input catalogue), and the tile/mass/redshift columns. A `predictions_manifest_model_<run>.csv` lists every batch (RA range, number of galaxies, file name). Batch files are never concatenated. Finished batches are skipped when the run is restarted; `PREDICTION_PLAN.json` makes sure a restart uses the same fitted model and batch layout.
+3. **Outputs.** Two files per RA batch in `predictions/` plus a manifest; see [Outputs](#outputs). Batches whose two files both exist are skipped when the run is restarted; `PREDICTION_PLAN.json` makes sure a restart uses the same fitted model and batch layout.
 
 Relevant settings:
 
@@ -92,6 +93,80 @@ subset_seed = 42                # seed of the training sample
 ra_step_deg = 10.0              # width of each RA slice (degrees)
 max_batch_galaxies = 500_000    # larger RA slices are split into parts
 train_montages = True           # montages for the training sample
+```
+
+---
+
+## Outputs
+
+Everything is written into `path_model_dir` (by default `<path_main_dir>/model_<run_number>/`); `<run>` below is `run_number`.
+
+### `mode = "full"`
+
+```
+model_<run>/
+├── final_morph_clust<run>.npz            # main result: catalogue + cluster label per galaxy
+├── id_label_featureVect_model_<run>.npz  # labels + feature vector per galaxy
+├── silhouette_curve_model_<run>.png      # silhouette score vs. number of clusters (Stage 6 sweep)
+├── montage_<run>_rgb/                    # Stage 7 montages, one PNG per cluster in each folder
+├── montage_<run>_mono/
+├── montage_<run>_unsharp_large/
+├── montage_<run>_unsharp_small/
+└── patches/                              # Stage 1 patch features (intermediate, see below)
+```
+
+| File | Contents |
+|---|---|
+| `final_morph_clust<run>.npz` | One entry per clustered galaxy: `object_id`, `labels` (final cluster, int), `silhouette_score` (per-galaxy, float32) and **every 1-D column of the input catalogue(s)** for that galaxy. Compressed. |
+| `id_label_featureVect_model_<run>.npz` | `object_id`, `labels`, `silhouette_score` and `features`: the dense float32 TF-IDF bag-of-visual-words vector of each galaxy, shape `(n_galaxies, nr_hac_clusters)`, rows sorted by `object_id`. About `4 × nr_hac_clusters` bytes per galaxy (≈ 16.5 GB for 1.37 M galaxies with 3000 words). |
+| `silhouette_curve_model_<run>.png` | Silhouette score of every `k` in the sweep (150–500, step 10) and the chosen `k`. |
+| `montage_<run>_<style>/cluster_<label>_<style>.png` | For every cluster, a grid of its galaxies in four styles: `rgb` (Lupton RGB of `bands_rgb_imaging`), `mono` (`monochrome_band`), `unsharp_large` and `unsharp_small` (unsharp-masked RGB). Clusters with ≥ 30 members show the 10 highest-silhouette, 10 random middle and 10 lowest-silhouette galaxies; smaller clusters show all members. |
+| `patches/` | `samples_chunk_*.npy` (patch features), `samples_object_id_chunk_*.npy` (galaxy of each patch) and `PATCH_EXTRACTION_DONE.json`. Kept so an interrupted run can restart without re-extracting patches; it can be large and may be deleted once the run has finished. |
+
+The intermediate files `FINAL_FEATURE_VECT.npy` and `FINAL_OBJECT_IDS.npy` written by Stage 5 are **deleted automatically** at the end of Stage 6, once both final `.npz` files are saved (their contents are in `id_label_featureVect_model_<run>.npz`).
+
+### `mode = "train_and_predict"`
+
+```
+model_<run>/
+├── final_morph_clust<run>.npz            # as in full mode, for the TRAINING SAMPLE only
+├── id_label_featureVect_model_<run>.npz  # as in full mode, for the TRAINING SAMPLE only
+├── silhouette_curve_model_<run>.png
+├── montage_<run>_*/                      # training sample, only if train_montages = True
+├── patches/                              # training-sample patches (intermediate)
+├── fitted_model/                         # everything needed to label new galaxies
+│   ├── stage2_pca.npz                    # PCA projection + standardisation
+│   ├── stage3_codebook.npz               # codebook nodes + re-standardisation
+│   ├── stage4_words.npz                  # visual word of every node
+│   ├── stage5_tfidf.npz                  # IDF weights
+│   ├── stage6_svd_kmeans.npz             # SVD components, cluster centres, silhouette centroids, k
+│   ├── stage6_kmeans.joblib              # fitted final K-Means
+│   └── TRAINING_DONE.json                # settings + training-ID hash (training is reused on rerun)
+└── predictions/                          # labels for ALL selected galaxies, one pair of files per RA batch
+    ├── predictions_model_<run>_batch<SSSS>_part<PPP>_RA_<low>_to_<high>.npz
+    ├── id_label_featureVect_model_<run>_batch<SSSS>_part<PPP>_RA_<low>_to_<high>.npz
+    ├── ...
+    ├── predictions_manifest_model_<run>.csv
+    └── PREDICTION_PLAN.json
+```
+
+`<SSSS>` is the RA slice number, `<PPP>` the part number within the slice (slices larger than `max_batch_galaxies` are split), and `<low>`/`<high>` the slice edges in degrees. Galaxies without a finite RA go into `predictions_model_<run>_RA_nonfinite_part<PPP>.npz` (and the matching `id_label_featureVect` file).
+
+| File in `predictions/` | Contents |
+|---|---|
+| `predictions_model_<run>_batch…npz` | `object_id`, `labels`, `silhouette_score`, `RA`, `catalog_file` (index of the input catalogue file), `catalog_row` (row in that file), `tile_index` and the mass/redshift columns. Use `catalog_file`/`catalog_row` to join back to the full catalogue. |
+| `id_label_featureVect_model_<run>_batch…npz` | `object_id`, `labels`, `silhouette_score` and `features`, with the same keys, dtypes and row order as `id_label_featureVect_model_<run>.npz` in full mode. For training galaxies the feature rows are identical to those in the training file. ≈ 6 GB for a batch of 500,000 galaxies with 3000 words. |
+| `predictions_manifest_model_<run>.csv` | One row per batch: RA range, slice/part, number of galaxies requested and labelled, galaxies dropped for non-finite patch features, and both file names. |
+| `PREDICTION_PLAN.json` | Fitted-model fingerprint and batch layout; a restart with a different model or layout is refused. |
+
+The batch files are never concatenated. Temporary `_work_*` folders (per-batch patches) are deleted after each batch. Galaxies with no usable patches, or with non-finite patch features, are not in the batch files (the count is in the manifest).
+
+To load, e.g., all predicted labels:
+
+```python
+import glob, numpy as np, pandas as pd
+parts = [dict(np.load(f, allow_pickle=True)) for f in sorted(glob.glob('model_<run>/predictions/predictions_model_*.npz'))]
+labels = pd.concat([pd.DataFrame(p) for p in parts], ignore_index=True)
 ```
 
 ---
@@ -133,7 +208,7 @@ Practical guidance:
 - Request memory from the **Total PSS** / **Main RSS** peaks, plus a margin (≈20–30 %), not from Total RSS or cgroup use.
 - `sacct`'s `MaxRSS` is sampled (every 30 s by default) and sums RSS over processes, so it can miss short peaks and over-count forked workers.
 - With `measure_ram = False` (default) nothing is measured and there is no extra thread.
-- The largest in-memory arrays are the patch feature matrix (Stages 2–4, scales with the number of patches) and the TF-IDF / SVD stage (Stage 6). `FINAL_FEATURE_VECT.npy` is memory-mapped rather than loaded. For catalogues of millions of galaxies, `mode = "train_and_predict"` keeps memory bounded by `train_subset_size` and `max_batch_galaxies`.
+- The largest in-memory arrays are the patch feature matrix (Stages 2–4, scales with the number of patches) and the TF-IDF / SVD stage (Stage 6). `FINAL_FEATURE_VECT.npy` is memory-mapped rather than loaded; it and `FINAL_OBJECT_IDS.npy` are deleted at the end of Stage 6, once `id_label_featureVect_model_<run>.npz` (which holds the same features and IDs) and `final_morph_clust<run>.npz` are saved. For catalogues of millions of galaxies, `mode = "train_and_predict"` keeps memory bounded by `train_subset_size` and `max_batch_galaxies`.
 
 ---
 

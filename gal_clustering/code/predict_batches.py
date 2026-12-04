@@ -14,9 +14,18 @@ The sky is cut into RA slices of ``ra_step_deg`` degrees, ``[low, high)``,
 with the last slice closed ``[low, ra_max]``. Empty slices are skipped and a
 slice with more than ``max_batch_galaxies`` galaxies is split into parts.
 Galaxies without a finite RA form one extra batch at the end. Every batch is
-written to its own file in ``<path_model_dir>/predictions/``; the batches are
-never joined into one file. A batch whose file already exists is skipped, so
-an interrupted run can simply be started again.
+written to its own files in ``<path_model_dir>/predictions/``; the batches are
+never joined into one file. Per batch there are two files:
+
+* ``predictions_model_<run>_batch...npz`` - labels, silhouettes and the
+  catalogue columns (RA, catalog_file, catalog_row, ...);
+* ``id_label_featureVect_model_<run>_batch...npz`` - ``object_id``, ``labels``,
+  ``silhouette_score`` and ``features`` (dense float32 TF-IDF vectors, one row
+  per galaxy), the same layout as ``id_label_featureVect_model_<run>.npz`` in
+  ``mode='full'``.
+
+A batch whose two files already exist is skipped, so an interrupted run can
+simply be started again.
 """
 import gc
 import glob
@@ -24,6 +33,7 @@ import hashlib
 import json
 import os
 import shutil
+import zipfile
 
 import joblib
 import numpy as np
@@ -33,7 +43,7 @@ from sklearn.feature_extraction.text import TfidfTransformer
 from sklearn.preprocessing import Normalizer
 
 from patch_extr import patch_extractionn
-from create_final_features import count_visual_words
+from create_final_features import count_visual_words, _save_dense_npy
 from create_kmeans_model import compute_fast_per_sample_silhouette
 
 FITTED_FILES = ('stage2_pca.npz', 'stage3_codebook.npz', 'stage4_words.npz',
@@ -89,11 +99,18 @@ class FittedModel:
         del x
         return self.node_labels[nearest].astype(np.int32, copy=False)
 
-    def galaxy_labels(self, samples_ids, words, block_rows=20_000):
-        """K-Means label and silhouette of every galaxy (Stages 5-6)."""
+    def galaxy_labels(self, samples_ids, words, block_rows=20_000, features_path=None):
+        """K-Means label and silhouette of every galaxy (Stages 5-6).
+
+        With ``features_path``, the dense float32 TF-IDF vectors (rows in the
+        order of the returned ``object_ids``) are written there as a ``.npy``,
+        block by block, exactly as Stage 5 writes FINAL_FEATURE_VECT.npy.
+        """
         counts, object_ids = count_visual_words(samples_ids, words, self.n_words)
         tfidf_csr = self.tfidf.transform(counts, copy=False)
         del counts
+        if features_path is not None:
+            _save_dense_npy(tfidf_csr, features_path, block_rows=block_rows)
 
         # Same dense float32 product as the training projection.
         x_comp = np.empty((tfidf_csr.shape[0], self.svd_components.shape[1]), dtype=np.float32)
@@ -155,6 +172,26 @@ def _batch_name(run_number, b):
             f"_RA_{b['ra_low']:07.3f}_to_{b['ra_high']:07.3f}.npz")
 
 
+def _features_name(name):
+    """Name of the batch file that also holds the feature vectors."""
+    return name.replace('predictions_model_', 'id_label_featureVect_model_', 1)
+
+
+def _save_featurevect_npz(path, object_ids, labels, sil, features_npy):
+    """Write ``object_id``, ``labels``, ``silhouette_score`` and ``features``
+    into one ``.npz`` (same keys and dtypes as the ``mode='full'`` file).
+
+    ``features`` is copied from the ``.npy`` file on disk into the archive, so
+    the dense matrix is never held in memory. ``np.load`` reads it like any
+    other array of the archive.
+    """
+    tmp = path[:-4] + '.tmp.npz'
+    np.savez(tmp, object_id=object_ids, labels=labels, silhouette_score=sil)
+    with zipfile.ZipFile(tmp, mode='a', compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+        zf.write(features_npy, arcname='features.npy')
+    os.replace(tmp, path)
+
+
 def _check_plan(pred_dir, plan):
     """Refuse to mix batch files from a different model or batch layout."""
     path = os.path.join(pred_dir, PLAN_FILE)
@@ -212,13 +249,16 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
     for k, b in enumerate(batches, 1):
         name = _batch_name(run_number, b)
         out_path = os.path.join(pred_dir, name)
+        feat_name = _features_name(name)
+        feat_path = os.path.join(pred_dir, feat_name)
         label = (f"batch {k}/{len(batches)}: RA nonfinite part {b['part']}" if b['slice'] is None else
                  f"batch {k}/{len(batches)}: RA [{b['ra_low']:.3f}, {b['ra_high']:.3f}"
                  f"{']' if b['slice'] == last_slice else ')'} part {b['part']}")
         row = {'batch': k, 'slice': b['slice'], 'part': b['part'], 'ra_low': b['ra_low'],
-               'ra_high': b['ra_high'], 'n_galaxies': len(b['rows']), 'file': name}
+               'ra_high': b['ra_high'], 'n_galaxies': len(b['rows']), 'file': name,
+               'features_file': feat_name}
 
-        if os.path.exists(out_path):
+        if os.path.exists(out_path) and os.path.exists(feat_path):
             with np.load(out_path, allow_pickle=True) as d:
                 row['n_predicted'] = int(d['labels'].shape[0])
             print(f"model {run_number}: {label}: already done, skipping")
@@ -270,13 +310,20 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
                 del keep
                 print(f"WARNING: {n_bad} galaxies in this batch have non-finite patch features and were left out.")
 
+        features_npy = os.path.join(work_dir, 'features.npy')
         if not have_patches or len(samples_ids) == 0:
             object_ids = np.empty(0, dtype=index['object_id'].dtype)
             labels = np.empty(0, dtype=np.int32)
             sil = np.empty(0, dtype=np.float32)
+            os.makedirs(work_dir, exist_ok=True)
+            np.save(features_npy, np.empty((0, model.n_words), dtype=np.float32))
         else:
-            object_ids, labels, sil = model.galaxy_labels(samples_ids, words)
+            object_ids, labels, sil = model.galaxy_labels(samples_ids, words, features_path=features_npy)
             del samples_ids, words
+
+        # Same content and layout as id_label_featureVect_model_<run>.npz of mode='full'.
+        _save_featurevect_npz(feat_path, object_ids, labels.astype(np.int32, copy=False),
+                              sil.astype(np.float32, copy=False), features_npy)
 
         pred = pd.DataFrame({'object_id': object_ids, 'labels': labels, 'silhouette_score': sil})
         pred = pred.merge(batch, on='object_id', how='left')
@@ -286,7 +333,7 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
         row['n_predicted'] = len(pred)
         row['n_nonfinite_dropped'] = n_bad
         manifest.append(row)
-        print(f"model {run_number}: {label}: {len(pred)} galaxies labelled -> {name}")
+        print(f"model {run_number}: {label}: {len(pred)} galaxies labelled -> {name}, {feat_name}")
 
         shutil.rmtree(work_dir, ignore_errors=True)
         del batch, pred, object_ids, labels, sil

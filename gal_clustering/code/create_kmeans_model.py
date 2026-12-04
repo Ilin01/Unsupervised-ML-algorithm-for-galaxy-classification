@@ -301,5 +301,16 @@ def kmeans_model(run_number, path_model_dir, threads, object_catalogue, save_par
         **{col: obj_catalogue[col].values for col in obj_catalogue.columns},
     )
 
+    # The intermediate Stage 5 files are now contained in
+    # id_label_featureVect_model_<run>.npz (features, object_id); remove them
+    # to free disk space once both final files are on disk.
+    final_files = [os.path.join(path_model_dir, f"id_label_featureVect_model_{run_number}.npz"),
+                   os.path.join(path_model_dir, f"final_morph_clust{run_number}.npz")]
+    if all(os.path.exists(f) for f in final_files):
+        for tmp_file in (feature_path, os.path.join(path_model_dir, "FINAL_OBJECT_IDS.npy")):
+            if os.path.exists(tmp_file):
+                os.remove(tmp_file)
+                print(f"model {run_number}: removed intermediate file {tmp_file}")
+
     print(f"model {run_number}: THE FINAL CLUSTERING IS FINISHED")
     return obj_catalogue
