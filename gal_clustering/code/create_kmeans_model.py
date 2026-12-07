@@ -10,6 +10,14 @@ Steps:
    Mini-Batch K-Means and pick the k with the highest silhouette score.
 5. Fit a full K-Means with that k, compute a per-object silhouette value,
    and save the labels merged with the input catalogue.
+
+Outputs (in path_model_dir)
+---------------------------
+* silhouette_curve_model_<run>.png      - silhouette score versus k
+* id_label_featureVect_model_<run>.npz  - object_id, labels, silhouette_score,
+                                          features (the TF-IDF vectors)
+* final_morph_clust<run>.npz            - the input catalogue columns plus
+                                          labels and silhouette_score
 """
 import gc
 import os
@@ -34,11 +42,24 @@ def auto_truncated_svd(feature_matrix, max_search_comps=500, min_comps=30, fit_s
 
     With ``return_components=True`` the projection matrix (n_features x
     optimal_k, float32) is returned as a fourth value.
+
+    Knee detection: the cumulative explained variance c(k) rises quickly for
+    the first components and then flattens. Both k and c(k) are rescaled to
+    [0, 1] over k = min_comps .. upper_bound, and the knee is the k where the
+    curve lies furthest above the straight line joining its two ends, i.e.
+    argmax(c_norm - k_norm). Components beyond it add little variance each.
+
+    Returns ``(projected, optimal_k, retained_var)`` where ``projected`` is the
+    (n_samples, optimal_k) float32 projection of every row and
+    ``retained_var`` the fraction of variance those components explain.
     """
     n_samples, n_features = feature_matrix.shape
+    # TruncatedSVD can return at most min(n_samples, n_features) - 1 components.
     hard_limit = min(n_samples - 1, n_features - 1)
     upper_bound = min(max_search_comps, hard_limit)
 
+    # The SVD axes are learned on a random subsample of at most fit_sample_size
+    # galaxies (enough to pin down the main directions, and much cheaper).
     n_fit = min(n_samples, int(fit_sample_size))
     if n_fit < n_samples:
         rng = np.random.default_rng(42)
@@ -67,6 +88,8 @@ def auto_truncated_svd(feature_matrix, max_search_comps=500, min_comps=30, fit_s
     gc.collect()
 
     cum_var = np.cumsum(svd.explained_variance_ratio_)
+
+    # Knee search over k = min_c .. upper_bound - 1 (see the docstring).
 
     min_c = min(min_comps, max(1, upper_bound - 1))
     x = np.arange(min_c, upper_bound)
@@ -105,7 +128,10 @@ def auto_truncated_svd(feature_matrix, max_search_comps=500, min_comps=30, fit_s
 
 
 def label_centroids(features, labels):
-    """Float32 mean of the members of every cluster (used by the silhouette)."""
+    """Float32 mean of the members of every cluster (used by the silhouette).
+
+    Labels are assumed to be 0 .. n_clusters-1; returns (n_clusters, n_features).
+    """
     n_features = features.shape[1]
     n_clusters = len(np.unique(labels))
 
@@ -122,6 +148,19 @@ def compute_fast_per_sample_silhouette(features, labels, chunk_size=50000, centr
 
     By default the centroids are the means of ``features`` per label. For new
     galaxies, pass the training ``centroids`` instead.
+
+    The exact silhouette of a galaxy uses its mean distance to every other
+    galaxy of its own cluster (a) and of the nearest other cluster (b), which
+    needs all N^2 pairwise distances. Here each cluster is replaced by its
+    centroid instead:
+
+        a = distance to the centroid of its own cluster
+        b = distance to the nearest other centroid
+        s = (b - a) / max(a, b)            in [-1, 1]
+
+    s close to 1: the galaxy sits well inside its cluster; s near 0: it lies
+    between two clusters; s < 0: another centroid is closer than its own.
+    The montages use s to rank galaxies within a cluster.
     """
     n_samples = features.shape[0]
     if centroids is None:
@@ -145,6 +184,8 @@ def compute_fast_per_sample_silhouette(features, labels, chunk_size=50000, centr
             rows = np.arange(n_chunk)
             row_arange_cache[n_chunk] = rows
 
+        # a: distance to own centroid. Masking that entry with inf leaves the
+        # nearest *other* centroid as the row minimum (b).
         a = dists[rows, chunk_lbls]
         dists[rows, chunk_lbls] = np.inf
         b = np.min(dists, axis=1)
@@ -161,6 +202,11 @@ def kmeans_model(run_number, path_model_dir, threads, object_catalogue, save_par
 
     If ``save_params_dir`` is given, the fitted SVD projection, the K-Means
     model and the silhouette centroids are saved there for prediction.
+
+    Reads FINAL_OBJECT_IDS.npy and FINAL_FEATURE_VECT.npy written by Stage 5
+    (rows in the same order) and deletes them once the two final .npz files are
+    saved. Returns the input catalogue merged with ``labels`` and
+    ``silhouette_score`` (inner join on object_id).
     """
     print(f"model {run_number}: THE FINAL MORPHOLOGICAL CLUSTERS ARE BEING CREATED")
 
@@ -190,6 +236,9 @@ def kmeans_model(run_number, path_model_dir, threads, object_catalogue, save_par
     del normalizer
 
     # --- Automated Silhouette Sweep for Optimal Clusters ---
+    # For every k, a fast Mini-Batch K-Means is fitted and its mean silhouette
+    # score is estimated on a random 10k-galaxy sample (the exact score is
+    # O(N^2)). The k with the highest score is used for the final model.
     lower_clust_lim = 150
     higher_clust_lim = 500
     step = 10
@@ -239,6 +288,8 @@ def kmeans_model(run_number, path_model_dir, threads, object_catalogue, save_par
 
     # --- Final Clustering ---
     print(f"Running final KMeans model with {optimal_clusters} clusters...")
+    # Full-batch K-Means (k-means++ initialisation, one run, fixed seed) on all
+    # galaxies gives the final, more accurate cluster assignment.
     kmeans = KMeans(n_clusters=optimal_clusters, random_state=42, n_init="auto")
     clust2_labels = kmeans.fit_predict(X_comp).astype(np.int32, copy=False)
 
@@ -258,6 +309,7 @@ def kmeans_model(run_number, path_model_dir, threads, object_catalogue, save_par
         print(f"CRITICAL: Failed calculating silhouette metrics: {e}. Falling back to zeros.")
         sil_scores_per_sample = np.zeros(len(FINAL_OBJECT_IDS), dtype=np.float32)
 
+    # train_and_predict mode: everything needed to label new galaxies later.
     if save_params_dir is not None:
         joblib.dump(kmeans, os.path.join(save_params_dir, "stage6_kmeans.joblib"))
         np.savez(

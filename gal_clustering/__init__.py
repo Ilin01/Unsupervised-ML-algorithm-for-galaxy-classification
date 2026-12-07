@@ -14,6 +14,26 @@ The package exposes two public functions:
 The individual pipeline stages live as plain modules in the ``code/``
 sub-directory, which is added to ``sys.path`` below so they can import each
 other by bare module name (e.g. ``from create_initial_features import ...``).
+
+Reading guide
+-------------
+Start with ``run_classify`` below: it calls one module per stage.
+
+    code/catalogue_io.py              Stage 0  read catalogue(s), apply cuts
+    code/patch_extr.py                Stage 1  cutout -> patch power spectra + 10 global parameters
+    code/create_initial_features.py   Stage 2  load patches, standardise, PCA (95% variance)
+    code/create_kmeans_batch_model.py Stage 3  mini-batch K-Means codebook of patches ("nodes")
+    code/create_agg_model.py          Stage 4  Ward HAC of nodes -> visual words; word per patch
+    code/create_final_features.py     Stage 5  TF-IDF bag of visual words per galaxy
+    code/create_kmeans_model.py       Stage 6  SVD, L2 norm, silhouette sweep, final K-Means
+    code/image_montage.py             Stage 7  per-cluster image montages
+    code/predict_batches.py           Stage 8  (train_and_predict) label all galaxies in RA batches
+    memory_monitor.py                 optional RAM logging (measure_ram=True)
+    code/deblend_objects.py           stand-alone cutout cleaning tool, not called here
+
+Each stage module begins with a docstring that explains its method, inputs and
+outputs. Every stage keeps a single row order for patches (``samples_ids``) and
+galaxies (sorted object ids), so arrays from one stage line up with the next.
 """
 import os
 

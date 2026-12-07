@@ -16,6 +16,12 @@ So the feature row of a single patch is laid out as
 
 and every patch of the same object carries the same 10 global features.
 
+Worked example (default settings: patch_size = window = 4, radial_width = 1,
+4 bands): a patch is 8 x 8 pixels; its pixels lie at most 4.95 px from the
+centre, giving 6 radial bins, of which the last (corner) bin is dropped, so
+5 bins x 2 weights = 10 numbers per band, 4 x 10 = 40 spectral features plus
+10 global ones = 50 features per patch.
+
 Each object is processed in its own worker process and written to a temporary
 ``temp_<id>.npz`` file; the temp files are then merged into
 ``samples_chunk_XXX.npy`` / ``samples_object_id_chunk_XXX.npy`` pairs inside
@@ -573,6 +579,8 @@ def patch_extractionn(path_model_dir, threads, window_size, radial_width, patch_
     )
 
     # --- Parallel extraction: each worker writes one temp_<id>.npz per object.
+    # imap_unordered hands back results as soon as each object finishes, so
+    # the order of objects in the chunk files can differ from run to run.
     temp_files = []
     with Pool(threads) as pool:
         for result_path in tqdm(pool.imap_unordered(worker_func, tasks), total=len(tasks), desc="Extracting Patches"):

@@ -16,6 +16,10 @@ Clusters with 30+ members show the 10 objects with the highest silhouette
 score (most typical), 10 random ones from the middle, and the 10 lowest
 (least typical). Each panel title shows the object ID and its silhouette.
 Clusters are processed in parallel, one cluster per worker.
+
+Output: montage_<run>_rgb/, montage_<run>_mono/, montage_<run>_unsharp_large/
+and montage_<run>_unsharp_small/ in path_model_dir, each holding one
+cluster_<label>_<style>.png per cluster.
 """
 import os
 import numpy as np
@@ -77,6 +81,7 @@ def make_plot_unsharp(images_data, objectID, silhouette_score, ax, kernel_fracti
     for img in (image_r, image_g, image_b):
         img[~np.isfinite(img)] = 0.
 
+    # Blur width in pixels: kernel_fraction x the longer side of the cutout.
     computed_sigma = max(1.0, max(image_r.shape) * kernel_fraction) 
     # Special case: a fraction of exactly 0.02 uses a fixed 4-pixel kernel.
     if kernel_fraction == 0.02:
@@ -124,7 +129,8 @@ def process_single_cluster(cluster_data, path_rgb, path_mono, path_unsharp_large
     # from the middle of the ranking, bottom 10.
     elif total_objects >= 30:
         df_sorted = df_cluster.sort_values('silhouette_score', ascending=False)
-        df_plot = pd.concat([df_sorted.head(10), df_sorted.iloc[10:-10].sample(n=10) if len(df_sorted) > 20 else pd.DataFrame(), df_sorted.tail(10)])
+        # The middle sample is seeded, so a rerun shows the same galaxies.
+        df_plot = pd.concat([df_sorted.head(10), df_sorted.iloc[10:-10].sample(n=10, random_state=42) if len(df_sorted) > 20 else pd.DataFrame(), df_sorted.tail(10)])
         rows, cols = 5, 6
     # Small cluster: show everyone, sorted by silhouette, on a near-square grid.
     else:
@@ -180,8 +186,8 @@ def process_single_cluster(cluster_data, path_rgb, path_mono, path_unsharp_large
 
     save_and_clear(fig_rgb, path_rgb, "rgb", title_text + " (Lupton RGB)")
     save_and_clear(fig_mono, path_mono, "mono", title_text + " (Monochrome)")
-    save_and_clear(fig_ul, path_unsharp_large, "unsharp_large", title_text + " (Unsharp: Large Kernel 0.6x)")
-    save_and_clear(fig_us, path_unsharp_small, "unsharp_small", title_text + " (Unsharp: Small Kernel 0.15x)")
+    save_and_clear(fig_ul, path_unsharp_large, "unsharp_large", title_text + " (Unsharp: Large Kernel 0.3x)")
+    save_and_clear(fig_us, path_unsharp_small, "unsharp_small", title_text + " (Unsharp: Small Kernel 0.1x)")
 
 def image_montage(run_number, threads, path_data_dir, path_model_dir, obj_catalogue, rgb_band_indices, mono_band_index, max_workers=24):
     """Write the montages of every cluster into ``montage_<run>_*`` folders

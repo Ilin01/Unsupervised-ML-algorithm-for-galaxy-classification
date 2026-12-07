@@ -5,6 +5,26 @@ There are far too many patches to run hierarchical clustering on directly, so
 they are first summarised by codebook centroids ("nodes"). Each node stands
 for a small region of patch-feature space; the nodes are then grouped further
 by HAC in ``create_agg_model``.
+
+Algorithm (a mini-batch K-Means written for very large data)
+-----------------------------------------------------------
+1. Start from ``max_nodes`` randomly chosen patches as the centroids.
+2. Each epoch draws a random subset of patches and walks through it in
+   batches. For every batch:
+     * a cKDTree built on the centroids finds each patch's nearest centroid
+       (multi-threaded, much faster than brute-force distances for 500k nodes);
+     * every centroid that received patches moves towards their mean by a
+       running-average step eta = n / (N + n), where n is the number of
+       patches it got in this batch and N the number it got before. So a
+       centroid is always the mean of every patch ever assigned to it;
+     * centroids that have never received a patch are re-seeded on random
+       patches of the batch, so no node is wasted.
+3. Stop when the 99th percentile of the centroid shifts between two epochs
+   stays below 0.01 (in standardised units) for 2 epochs in a row, or after
+   100 epochs.
+
+The random generator is seeded (42), so a run on the same patch matrix in the
+same order gives the same codebook.
 """
 import gc
 import numpy as np
@@ -22,6 +42,21 @@ def reduce_dataset_kmeans(
 ):
     """Fit ``max_nodes`` centroids by repeated epochs of multi-core ``cKDTree``
     nearest-centroid assignment over random patch subsamples, with early stopping.
+
+    Parameters
+    ----------
+    data_init : (n_patches, n_dims) array or DataFrame
+        Standardised PCA features of every patch.
+    max_nodes : int
+        Number of centroids (codebook size).
+    batch_size : int
+        Patches assigned per centroid update.
+    samples_per_epoch : int
+        Patches drawn (without replacement) in each epoch.
+
+    Returns
+    -------
+    centers : (max_nodes, n_dims) float32 array
     """
     effective_batch_size = max(int(batch_size), 1)
 
@@ -37,7 +72,8 @@ def reduce_dataset_kmeans(
     centers = np.array(data_values[init_idx], dtype=np.float32, copy=True)
     actual_nodes = len(centers)
 
-    # Per-node sample count for decaying mini-batch step size: eta_c = 1 / (count_c + 1)
+    # Per-node count N of patches assigned so far; it sets the decaying step
+    # size eta = n / (N + n) used below.
     del init_idx
     node_counts = np.zeros(actual_nodes, dtype=np.float64)
 
@@ -59,16 +95,20 @@ def reduce_dataset_kmeans(
             batch_idx = indices[i : i + effective_batch_size]
             batch = np.asarray(data_values[batch_idx], dtype=np.float32)
 
+            # Index of the nearest centroid of every patch (workers=-1: all cores).
             nearest = tree.query(batch, k=1, workers=-1)[1].ravel()
 
             counts = np.bincount(nearest, minlength=actual_nodes)
             active = np.flatnonzero(counts)
 
             if active.size > 0:
+                # Sum of the patches assigned to each centroid in this batch.
                 sums = np.zeros((actual_nodes, n_features), dtype=np.float64)
                 np.add.at(sums, nearest, batch)
 
-                # Mini-batch K-Means per-centroid learning rate update
+                # Mini-batch K-Means per-centroid learning rate update:
+                # new centre = (N * old centre + n * batch mean) / (N + n),
+                # i.e. the running mean of all patches the node has seen.
                 eta = counts[active] / (node_counts[active] + counts[active])
                 node_counts[active] += counts[active]
 
@@ -89,7 +129,9 @@ def reduce_dataset_kmeans(
         # epoch's index array before the convergence check.
         del tree, indices
 
-        # EARLY STOPPING CHECK: Measure centroid movement
+        # EARLY STOPPING CHECK: Measure centroid movement.
+        # The 99th percentile (rather than the maximum) ignores the few
+        # centroids that keep jumping, e.g. ones just re-seeded.
         if previous_centers is not None:
             shifts = np.linalg.norm(centers - previous_centers, axis=1)
             p99_center_shift = np.percentile(shifts, 99)
@@ -120,12 +162,21 @@ def optimized_model(run_number, samples, max_nodes=500000, save_params_path=None
 
     If ``save_params_path`` is given, the codebook nodes and the
     standardisation mean/scale are saved there for prediction.
+
+    The PCA components have very different variances (the first carries the
+    most), so they are z-scored again first; otherwise the Euclidean distances
+    used by K-Means would be dominated by the first few components.
+
+    Returns the codebook ``nodes`` and ``samples`` (standardised in place, so
+    it is the same array object that was passed in).
     """
     print(f"model {run_number}: CREATING THE K-MEANS REDUCTION MODEL")
 
     print(f"model {run_number}: Standardizing PCA features for Euclidean distance calculations...")
     samples, std_mean, std_scale = standardize_inplace(samples)
 
+    # Every batch has at least as many patches as there are nodes, and an
+    # epoch covers about 10 patches per node.
     batch_size = max(500000, max_nodes)
     samples_per_epoch = max(5_000_000, max_nodes * 10)
 

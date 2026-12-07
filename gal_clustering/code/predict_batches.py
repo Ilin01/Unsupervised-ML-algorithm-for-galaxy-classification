@@ -48,8 +48,17 @@ from create_final_features import count_visual_words, _save_dense_npy
 from catalogue_io import gather_catalogue_columns
 from create_kmeans_model import compute_fast_per_sample_silhouette
 
+# Files written into fitted_model/ during training (see the save_params_* paths
+# in __init__.run_classify) and what each holds:
+#   stage2_pca.npz          standardisation + PCA projection of the patch features
+#   stage3_codebook.npz     codebook nodes + their re-standardisation mean/scale
+#   stage4_words.npz        visual word of every codebook node
+#   stage5_tfidf.npz        idf weight of every visual word
+#   stage6_svd_kmeans.npz   SVD projection, K-Means centres, silhouette centroids
+#   stage6_kmeans.joblib    the fitted sklearn KMeans object (used for predict)
 FITTED_FILES = ('stage2_pca.npz', 'stage3_codebook.npz', 'stage4_words.npz',
                 'stage5_tfidf.npz', 'stage6_svd_kmeans.npz', 'stage6_kmeans.joblib')
+# Settings of the prediction run, stored in predictions/ to detect a changed setup.
 PLAN_FILE = 'PREDICTION_PLAN.json'
 
 
@@ -74,6 +83,8 @@ class FittedModel:
         self.node_labels = load('stage4_words.npz')['node_labels']
         tf = load('stage5_tfidf.npz')
         self.n_words = int(tf['n_words'])
+        # Rebuild a "fitted" transformer from the saved idf weights, without
+        # refitting (refitting on the new galaxies would change the weights).
         self.tfidf = TfidfTransformer(norm='l2', sublinear_tf=True)
         self.tfidf.idf_ = tf['idf']
         self.tfidf.n_features_in_ = self.n_words
@@ -92,7 +103,10 @@ class FittedModel:
         self.fingerprint = h.hexdigest()
 
     def patch_words(self, samples):
-        """Visual word of every patch row (float32 patch features in)."""
+        """Visual word of every patch row (float32 patch features in).
+
+        Replays Stages 2-4 on new patches with the saved training parameters.
+        """
         x = samples @ self.proj_matrix          # Stage 2: standardise + PCA (folded)
         x -= self.proj_offset
         x -= self.std_mean                      # Stage 3: re-standardise
@@ -108,6 +122,7 @@ class FittedModel:
         order of the returned ``object_ids``) are written there as a ``.npy``,
         block by block, exactly as Stage 5 writes FINAL_FEATURE_VECT.npy.
         """
+        # Stage 5: word histogram per galaxy, weighted with the training idf.
         counts, object_ids = count_visual_words(samples_ids, words, self.n_words)
         tfidf_csr = self.tfidf.transform(counts, copy=False)
         del counts
@@ -122,6 +137,8 @@ class FittedModel:
             del dense
         del tfidf_csr
 
+        # Stage 6: L2 normalise, then the nearest training K-Means centre is the
+        # label; the silhouette uses the training cluster centroids.
         x_comp = Normalizer(norm='l2', copy=False).fit_transform(x_comp).astype(np.float32, copy=False)
         labels = self.kmeans.predict(x_comp).astype(np.int32, copy=False)
         sil = compute_fast_per_sample_silhouette(x_comp, labels, centroids=self.sil_centroids)
@@ -134,13 +151,20 @@ def plan_ra_batches(ra, ra_step_deg, max_batch_galaxies):
 
     Returns a list of dicts with ``slice``, ``part``, ``ra_low``, ``ra_high``
     and ``rows`` (positions into ``ra``).
+
+    Example: RA from 0.5 to 25.0 with ra_step_deg=10 gives the slices
+    [0.5, 10.5), [10.5, 20.5) and [20.5, 25.0]; a slice holding 1.2M galaxies
+    with max_batch_galaxies=500k becomes 3 parts of 400k each.
     """
     ra = np.asarray(ra, dtype=np.float64)
     finite = np.flatnonzero(np.isfinite(ra))
+    # Positions of the galaxies with a finite RA, sorted by RA, so every slice
+    # is a contiguous range of `order` found with a binary search.
     order = finite[np.argsort(ra[finite], kind='stable')]
     ra_sorted = ra[order]
 
     def split(rows):
+        """Cut one slice into equal parts of at most max_batch_galaxies."""
         if max_batch_galaxies is None or len(rows) <= max_batch_galaxies:
             return [rows]
         return np.array_split(rows, int(np.ceil(len(rows) / max_batch_galaxies)))
@@ -168,6 +192,8 @@ def plan_ra_batches(ra, ra_step_deg, max_batch_galaxies):
 
 
 def _batch_name(run_number, b):
+    """File name of a batch, e.g.
+    predictions_model_55_batch0003_part000_RA_030.000_to_040.000.npz."""
     if b['slice'] is None:
         return f"predictions_model_{run_number}_RA_nonfinite_part{b['part']:03d}.npz"
     return (f"predictions_model_{run_number}_batch{b['slice']:04d}_part{b['part']:03d}"
@@ -224,7 +250,13 @@ def _morph_setting(morph_band_index, ml_band_indices):
 
 
 def _check_plan(pred_dir, plan):
-    """Refuse to mix batch files from a different model or batch layout."""
+    """Refuse to mix batch files from a different model or batch layout.
+
+    ``plan`` describes this run (model fingerprint, catalogue files, settings).
+    If predictions/ already holds batch files made with a different plan, the
+    run stops instead of silently skipping those batches as "done". Otherwise
+    the plan is (re)written.
+    """
     path = os.path.join(pred_dir, PLAN_FILE)
     existing = glob.glob(os.path.join(pred_dir, 'predictions_model_*.npz'))
     if os.path.exists(path):
@@ -252,6 +284,16 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
     Writes one ``.npz`` per batch and a ``predictions_manifest_model_<run>.csv``
     listing all batches, into ``<path_model_dir>/predictions/``. Returns the
     manifest path.
+
+    Per batch:
+      1. extract the patches of its galaxies into a scratch folder _work_<batch>/
+         (same code as Stage 1 of training);
+      2. map every patch to its visual word (``FittedModel.patch_words``);
+      3. drop galaxies with non-finite patch features;
+      4. label every galaxy (``FittedModel.galaxy_labels``) and write the
+         feature-vector file, then the prediction file with all catalogue
+         columns; delete the scratch folder.
+    A batch whose two output files exist is skipped (resume after a crash).
     """
     fitted_dir = os.path.join(path_model_dir, 'fitted_model')
     pred_dir = os.path.join(path_model_dir, 'predictions')
@@ -293,6 +335,8 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
                'ra_high': b['ra_high'], 'n_galaxies': len(b['rows']), 'file': name,
                'features_file': feat_name}
 
+        # Both files are written via a temporary name and os.replace, so an
+        # existing file is always complete.
         if os.path.exists(out_path) and os.path.exists(feat_path):
             with np.load(out_path, allow_pickle=True) as d:
                 row['n_predicted'] = int(d['labels'].shape[0])
@@ -316,6 +360,8 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
             id_col='object_id', tile_col='tile_index' if has_tile else None,
             morph_band_index=morph_band_index)
 
+        # Visual words chunk by chunk, so only one chunk of raw patch features
+        # is in memory at a time.
         ids_parts, word_parts, bad = [], [], []
         patch_dir = os.path.join(work_dir, 'patches')
         for s_file, i_file in zip(sorted(glob.glob(os.path.join(patch_dir, 'samples_chunk_*.npy'))),
@@ -347,6 +393,8 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
                 print(f"WARNING: {n_bad} galaxies in this batch have non-finite patch features and were left out.")
 
         features_npy = os.path.join(work_dir, 'features.npy')
+        # No usable galaxy in this batch: still write empty files so the batch
+        # counts as done.
         if not have_patches or len(samples_ids) == 0:
             object_ids = np.empty(0, dtype=index['object_id'].dtype)
             labels = np.empty(0, dtype=np.int32)
@@ -362,6 +410,8 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
                               sil.astype(np.float32, copy=False), features_npy)
 
         pred = pd.DataFrame({'object_id': object_ids, 'labels': labels, 'silhouette_score': sil})
+        # Attach RA, catalog_file and catalog_row of each labelled galaxy, which
+        # locate its full row in the input catalogue.
         pred = pred.merge(batch, on='object_id', how='left')
         arrays = _prediction_arrays(pred, files, id_col, tile_col, ra_col,
                                     empty_from=batch['catalog_file'].to_numpy())

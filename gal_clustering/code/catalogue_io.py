@@ -22,6 +22,7 @@ import os
 import numpy as np
 import pandas as pd
 
+# A catalog_path string containing any of these is treated as a glob pattern.
 GLOB_CHARS = ('*', '?', '[')
 
 
@@ -51,6 +52,7 @@ def resolve_catalog_paths(catalog_path):
             raise FileNotFoundError(f"No catalogue files found for: {item}")
         files += found
 
+    # dict.fromkeys removes duplicates while keeping the first-seen order.
     files = list(dict.fromkeys(os.path.abspath(f) for f in files))
     for f in files:
         ext = os.path.splitext(f)[1].lower()
@@ -96,7 +98,11 @@ def _column_names(path):
 
 
 def _normalise_names(df, id_col, tile_col, source):
-    """Copy the ID / tile columns to the names the later stages rely on."""
+    """Copy the ID / tile columns to the names the later stages rely on.
+
+    The original columns are kept, so the output catalogue still has them
+    under the user's names as well.
+    """
     if id_col not in df.columns:
         raise KeyError(f"ID column '{id_col}' not found in catalogue columns of {source}: {list(df.columns)}")
     if id_col != 'object_id':
@@ -109,7 +115,11 @@ def _normalise_names(df, id_col, tile_col, source):
 def _apply_cuts(df, id_col, tile_col, mass_col, z_col, quality_flag_col, quality_flag_val,
                 mass_min, mass_max, z_min, z_max, source):
     """Apply the selection cuts to one file's rows. The index keeps the original
-    row numbers of the file."""
+    row numbers of the file.
+
+    The index is not reset here on purpose: ``build_catalogue_index`` stores
+    it as ``catalog_row`` so a galaxy's full row can be re-read later.
+    """
     df = _normalise_names(df, id_col, tile_col, source)
 
     # --- Robust check: only filter by quality flag if the column is provided ---
@@ -224,6 +234,8 @@ def build_catalogue_index(catalog_path, ra_col, id_col='object_id', tile_col='ti
     Returns ``(files, index)``.
     """
     files = resolve_catalog_paths(catalog_path)
+    # Only these columns are read from each file (None entries dropped), which
+    # keeps the index small even for catalogues with hundreds of columns.
     wanted = [c for c in dict.fromkeys((id_col, tile_col, ra_col, mass_col, z_col, quality_flag_col)) if c]
     extra_cols = [c for c in dict.fromkeys((mass_col, z_col)) if c]
 
@@ -246,6 +258,8 @@ def build_catalogue_index(catalog_path, ra_col, id_col='object_id', tile_col='ti
         }
         if tile_col is not None and 'tile_index' in df.columns:
             part['tile_index'] = df['tile_index'].to_numpy()
+        # RA is always stored as float64 under the name 'RA'; unparsable values
+        # become NaN (such galaxies are put in one extra batch at prediction).
         part['RA'] = pd.to_numeric(df[ra_col], errors='coerce').to_numpy(dtype=np.float64)
         for c in extra_cols:
             if c in df.columns:
@@ -265,6 +279,7 @@ def sample_training_rows(n_total, train_subset_size, subset_seed):
     would be at least as large as the pool."""
     if train_subset_size is None or int(train_subset_size) >= n_total:
         return np.arange(n_total)
+    # Drawn without replacement and sorted, so the rows are read in file order.
     rng = np.random.default_rng(subset_seed)
     return np.sort(rng.choice(n_total, size=int(train_subset_size), replace=False))
 
@@ -335,6 +350,8 @@ def gather_catalogue_columns(files, file_no, row_no, empty_from=()):
     for f in sources:
         pos = np.flatnonzero(file_no == f)
         cols = _read_rows(files[int(f)], row_no[pos])
+        # Scatter this file's rows into their positions of the output arrays;
+        # `filled` remembers which positions each column has received.
         for key, values in cols.items():
             if key not in out:
                 out[key] = np.empty((n,) + values.shape[1:], dtype=values.dtype)

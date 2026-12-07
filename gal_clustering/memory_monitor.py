@@ -3,6 +3,23 @@ Optional memory logging for ``run_classify(measure_ram=True)``.
 
 Only imported when ``measure_ram`` is True. Reads /proc and /sys (Linux), so it
 needs no extra packages; anything unreadable is shown as ``n/a``.
+
+How it works
+------------
+``run_classify`` wraps the run in ``with MemoryMonitor(...)`` and calls
+``begin(stage)`` / ``end()`` around every stage (``log(label)`` after every
+prediction batch). A daemon thread samples every ``interval`` seconds:
+
+* main process: current RSS, plus the kernel's own peak (VmHWM), which also
+  catches spikes between two samples; the peak is reset at each stage start;
+* worker processes (all descendants, e.g. multiprocessing.Pool workers): RSS
+  and PSS (PSS divides shared pages between the processes that share them);
+* the Slurm cgroup: memory used, and its limit if one is set.
+
+Each stage keeps its own peak values; ``summary()`` prints them as a table.
+
+Terms: RSS = resident memory of a process; PSS = proportional set size;
+cgroup = the kernel memory accounting group Slurm puts the job in.
 """
 import os
 import resource
@@ -32,6 +49,7 @@ def _kib_fields(text, *names):
 
 
 def _int_file(path):
+    """Integer content of a /sys file, or None."""
     try:
         return int(_read(path))
     except (TypeError, ValueError):  # missing file, or "max"
@@ -125,10 +143,12 @@ def _cgroup_memory(cgroup):
 
 
 def _g(value):
+    """Bytes as a GiB string, 'n/a' for None."""
     return f'{value / GIB:.2f}' if value is not None else 'n/a'
 
 
 def _larger(a, b):
+    """max(a, b) where None means 'unknown'."""
     return b if a is None else a if b is None else max(a, b)
 
 
@@ -172,6 +192,7 @@ class MemoryMonitor:
             return False
 
     def _sample(self):
+        """Take one measurement and raise the stage and job peaks if needed."""
         with self.lock:
             rss, hwm = self._main()
             total, pss = rss, rss
@@ -204,6 +225,7 @@ class MemoryMonitor:
             self.job_cgroup = _larger(self.job_cgroup, usage)
 
     def _loop(self):
+        """Background thread: sample until stop is set."""
         while not self.stop.wait(self.interval):
             try:
                 self._sample()
