@@ -143,7 +143,7 @@ model_<run>/
 │   ├── stage6_kmeans.joblib              # fitted final K-Means
 │   └── TRAINING_DONE.json                # settings + training-ID hash (training is reused on rerun)
 └── predictions/                          # labels for ALL selected galaxies, one pair of files per RA batch
-    ├── predictions_model_<run>_batch<SSSS>_part<PPP>_RA_<low>_to_<high>.npz
+    ├── predictions_model_<run>_batch<SSSS>_part<PPP>_RA_<low>_to_<high>.npz   # labels + all catalogue columns
     ├── id_label_featureVect_model_<run>_batch<SSSS>_part<PPP>_RA_<low>_to_<high>.npz
     ├── ...
     ├── predictions_manifest_model_<run>.csv
@@ -154,10 +154,10 @@ model_<run>/
 
 | File in `predictions/` | Contents |
 |---|---|
-| `predictions_model_<run>_batch…npz` | `object_id`, `labels`, `silhouette_score`, `RA`, `catalog_file` (index of the input catalogue file), `catalog_row` (row in that file), `tile_index` and the mass/redshift columns. Use `catalog_file`/`catalog_row` to join back to the full catalogue. |
+| `predictions_model_<run>_batch…npz` | `object_id`, `labels`, `silhouette_score`, `RA` (copy of `ra_col`), `catalog_file` (position of the input catalogue file in the sorted file list), `catalog_row` (row in that file), `tile_index`, followed by **every column of the input catalogue** for the same galaxies, multi-dimensional ones included (e.g. `(n, 2)` 68 % intervals). A catalogue column whose name clashes with one of the first seven keys is stored as `catalogue_<name>`. With several catalogue files, a column missing from some of them is filled with NaN (numeric) or None. |
 | `id_label_featureVect_model_<run>_batch…npz` | `object_id`, `labels`, `silhouette_score` and `features`, with the same keys, dtypes and row order as `id_label_featureVect_model_<run>.npz` in full mode. For training galaxies the feature rows are identical to those in the training file. ≈ 6 GB for a batch of 500,000 galaxies with 3000 words. |
 | `predictions_manifest_model_<run>.csv` | One row per batch: RA range, slice/part, number of galaxies requested and labelled, galaxies dropped for non-finite patch features, and both file names. |
-| `PREDICTION_PLAN.json` | Fitted-model fingerprint and batch layout; a restart with a different model or layout is refused. |
+| `PREDICTION_PLAN.json` | Fitted-model fingerprint, batch layout and file format; a restart with a different model, layout or format is refused (move or delete the old `predictions/` folder first). |
 
 The batch files are never concatenated. Temporary `_work_*` folders (per-batch patches) are deleted after each batch. Galaxies with no usable patches, or with non-finite patch features, are not in the batch files (the count is in the manifest).
 

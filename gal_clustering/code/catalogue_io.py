@@ -286,3 +286,75 @@ def materialize_rows(files, index_rows, id_col='object_id', tile_col='tile_index
     out = parts[0] if len(parts) == 1 else pd.concat(parts, ignore_index=True)
     del parts
     return out
+
+
+def _read_rows(path, rows):
+    """Every column of one catalogue file, restricted to ``rows`` (in that order).
+
+    Unlike ``_read_table``, multi-dimensional ``.npz`` arrays (e.g. ``(n, 2)``
+    68 % intervals) are kept too, as long as their first axis is the row axis.
+    ``.npz`` files are read one column at a time, so only one full column is in
+    memory at once. Returns a dict ``{name: array}`` in the file's column order.
+    """
+    rows = np.asarray(rows, dtype=np.int64)
+    if path.lower().endswith('.csv'):
+        table = pd.read_csv(path)
+        out = {c: table[c].to_numpy()[rows] for c in table.columns}
+        del table
+        return out
+
+    out = {}
+    with np.load(path, allow_pickle=True) as data:
+        n_rows = None
+        for key in data.files:              # the row count: length of the 1-D columns
+            arr = data[key]
+            if arr.ndim == 1:
+                n_rows = arr.shape[0]
+                break
+        for key in data.files:
+            arr = data[key]
+            if arr.ndim >= 1 and arr.shape[0] == n_rows:
+                out[key] = arr[rows]
+            del arr
+    return out
+
+
+def gather_catalogue_columns(files, file_no, row_no, empty_from=()):
+    """All catalogue columns of the galaxies given by ``(file_no, row_no)`` pairs.
+
+    Returns a dict ``{name: array}`` whose rows follow the order of the pairs.
+    With several files, a column missing from some of them is filled with NaN
+    (numeric) or None (other types). ``empty_from`` lists file numbers used to
+    get the column names and dtypes when there are no galaxies at all.
+    """
+    file_no = np.asarray(file_no)
+    row_no = np.asarray(row_no, dtype=np.int64)
+    n = len(file_no)
+    out, filled = {}, {}
+    sources = np.unique(file_no) if n else np.unique(np.asarray(empty_from, dtype=np.int64))[:1]
+    for f in sources:
+        pos = np.flatnonzero(file_no == f)
+        cols = _read_rows(files[int(f)], row_no[pos])
+        for key, values in cols.items():
+            if key not in out:
+                out[key] = np.empty((n,) + values.shape[1:], dtype=values.dtype)
+                filled[key] = np.zeros(n, dtype=bool)
+            else:
+                dtype = np.result_type(out[key].dtype, values.dtype)
+                if dtype != out[key].dtype:          # e.g. longer strings in this file
+                    out[key] = out[key].astype(dtype)
+            out[key][pos] = values
+            filled[key][pos] = True
+        del cols
+
+    for key, ok in filled.items():
+        if not ok.all():                    # column missing in some files
+            col = out[key]
+            if col.dtype.kind in 'iufb':
+                col = col.astype(np.float64)
+                col[~ok] = np.nan
+            else:
+                col = col.astype(object)
+                col[~ok] = None
+            out[key] = col
+    return out

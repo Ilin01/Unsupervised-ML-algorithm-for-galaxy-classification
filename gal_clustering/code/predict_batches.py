@@ -17,8 +17,9 @@ Galaxies without a finite RA form one extra batch at the end. Every batch is
 written to its own files in ``<path_model_dir>/predictions/``; the batches are
 never joined into one file. Per batch there are two files:
 
-* ``predictions_model_<run>_batch...npz`` - labels, silhouettes and the
-  catalogue columns (RA, catalog_file, catalog_row, ...);
+* ``predictions_model_<run>_batch...npz`` - labels, silhouettes, ``RA``,
+  ``catalog_file``, ``catalog_row`` and every column of the input catalogue
+  (multi-dimensional columns such as 68 % intervals included);
 * ``id_label_featureVect_model_<run>_batch...npz`` - ``object_id``, ``labels``,
   ``silhouette_score`` and ``features`` (dense float32 TF-IDF vectors, one row
   per galaxy), the same layout as ``id_label_featureVect_model_<run>.npz`` in
@@ -44,6 +45,7 @@ from sklearn.preprocessing import Normalizer
 
 from patch_extr import patch_extractionn
 from create_final_features import count_visual_words, _save_dense_npy
+from catalogue_io import gather_catalogue_columns
 from create_kmeans_model import compute_fast_per_sample_silhouette
 
 FITTED_FILES = ('stage2_pca.npz', 'stage3_codebook.npz', 'stage4_words.npz',
@@ -192,6 +194,27 @@ def _save_featurevect_npz(path, object_ids, labels, sil, features_npy):
     os.replace(tmp, path)
 
 
+# Keys written by the pipeline itself; a catalogue column with one of these
+# names is stored as ``catalogue_<name>`` instead.
+PIPELINE_KEYS = ('object_id', 'labels', 'silhouette_score', 'RA', 'catalog_file', 'catalog_row', 'tile_index')
+
+
+def _prediction_arrays(pred, files, id_col, tile_col, ra_col, empty_from):
+    """Arrays for one ``predictions_model_...npz``: the pipeline columns
+    followed by every column of the input catalogue for the same galaxies."""
+    arrays = {c: pred[c].to_numpy() for c in PIPELINE_KEYS if c in pred.columns}
+    catalogue = gather_catalogue_columns(files, pred['catalog_file'].to_numpy(),
+                                         pred['catalog_row'].to_numpy(), empty_from=empty_from)
+    # The same column under its own name is not stored twice.
+    same = {id_col: 'object_id', tile_col: 'tile_index', ra_col: 'RA'}
+    for name, values in catalogue.items():
+        if same.get(name) == name:
+            continue
+        arrays[f'catalogue_{name}' if name in arrays else name] = values
+    del catalogue
+    return arrays
+
+
 def _check_plan(pred_dir, plan):
     """Refuse to mix batch files from a different model or batch layout."""
     path = os.path.join(pred_dir, PLAN_FILE)
@@ -213,7 +236,8 @@ def _check_plan(pred_dir, plan):
 
 def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, window_size,
                           radial_width, patch_step, path_data_dir, ml_band_indices,
-                          ra_step_deg=10.0, max_batch_galaxies=500_000, mem=None):
+                          ra_step_deg=10.0, max_batch_galaxies=500_000, mem=None,
+                          id_col='object_id', tile_col='tile_index', ra_col='RA'):
     """Label every galaxy of ``index`` (from ``build_catalogue_index``) batch by batch.
 
     Writes one ``.npz`` per batch and a ``predictions_manifest_model_<run>.csv``
@@ -236,10 +260,11 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
         'patch_size': int(window_size), 'patch_step': float(patch_step), 'radial_width': float(radial_width),
         'ml_band_indices': [int(b) for b in ml_band_indices],
         'path_data_dir': os.path.abspath(path_data_dir),
+        # Version 2: prediction files hold every catalogue column.
+        'prediction_format': 2,
     })
 
     has_tile = 'tile_index' in index.columns
-    keep_cols = [c for c in index.columns if c != 'object_id']
     manifest_path = os.path.join(pred_dir, f'predictions_manifest_model_{run_number}.csv')
     manifest = []
     last_slice = max((b['slice'] for b in batches if b['slice'] is not None), default=None)
@@ -327,9 +352,12 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
 
         pred = pd.DataFrame({'object_id': object_ids, 'labels': labels, 'silhouette_score': sil})
         pred = pred.merge(batch, on='object_id', how='left')
+        arrays = _prediction_arrays(pred, files, id_col, tile_col, ra_col,
+                                    empty_from=batch['catalog_file'].to_numpy())
         tmp_path = out_path[:-4] + '.tmp.npz'
-        np.savez(tmp_path, **{c: pred[c].to_numpy() for c in ['object_id', 'labels', 'silhouette_score'] + keep_cols})
+        np.savez(tmp_path, **arrays)
         os.replace(tmp_path, out_path)
+        del arrays
         row['n_predicted'] = len(pred)
         row['n_nonfinite_dropped'] = n_bad
         manifest.append(row)

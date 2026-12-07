@@ -328,7 +328,8 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
                 predict_in_ra_batches(
                     index, files, path_model_dir, run_number, threads, window_size,
                     radial_width, patch_step, path_data_dir, ml_band_indices,
-                    ra_step_deg=ra_step_deg, max_batch_galaxies=max_batch_galaxies, mem=mem)
+                    ra_step_deg=ra_step_deg, max_batch_galaxies=max_batch_galaxies, mem=mem,
+                    id_col=id_col, tile_col=tile_col, ra_col=ra_col)
                 del index
                 gc.collect()
 
