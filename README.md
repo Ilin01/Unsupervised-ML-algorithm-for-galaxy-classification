@@ -14,7 +14,7 @@ The codebase has been tested, refactored, and validated on **Hyper Suprime-Cam (
 1. **Multi-Scale Patch Extraction & 2D Fourier Power Spectra:** 
    Extracts multi-band sub-patches across each galaxy cutout and computes radially binned 2D Fast Fourier Transform (FFT) power spectra weighted by dual spatial-frequency Gaussian kernels, alongside local colour and structural gradients.
 2. **Global Structural & Lensing Vector:** 
-   Complements local patch textures with a 10-parameter galaxy-wide structural vector, including Concentration ($C$), Asymmetry ($A$), Clumpiness ($S$), $M_{20}$, radially binned $m=2$ Fourier modes ($m_{2,\text{in}}, m_{2,\text{out}}$), boxiness/diskiness ($a_4$), axis ratio ($b/a$), Centroid Shift ($D_0$), Ring Index ($R_{\text{I}}$), and an Inner/Outer Colour Gradient Index.
+   Complements local patch textures with a 10-parameter galaxy-wide structural vector: Concentration ($C$), Asymmetry ($A$), $M_{20}$, radially binned $m=2$ Fourier modes ($m_{2,\text{in}}, m_{2,\text{out}}$), boxiness/diskiness ($a_4$), axis ratio ($b/a$), Centroid Shift ($D_0$), Ring Index ($R_{\text{I}}$), and an Inner/Outer Colour Gradient Index. The band these parameters are measured on is set with `morphology_band` (default: the first band of `selected_bands_ml`).
 3. **Morphological Codebook Generation:** 
    Compresses millions to billions of extracted sub-patches into a discrete visual codebook (up to 500,000 `MiniBatchKMeans`-style nodes, then `nr_hac_clusters` visual words via **Hierarchical Agglomerative Clustering (HAC)**).
 4. **TF-IDF Weighting & Automated SVD Knee Detection:** 
@@ -63,6 +63,19 @@ The pipeline accepts the following inputs:
        python ml_script.py
 
    On a cluster, run it inside a batch job (e.g. Slurm), not on a login/head node.
+
+### Band settings
+
+All band names refer to entries of `available_bands` (the order of the bands in each `.npy` cutout, shortest to longest wavelength):
+
+| Setting | Used for |
+|---|---|
+| `selected_bands_ml` | Bands whose patch power spectra form the ML features (at least 2). |
+| `morphology_band` | Band on which the 10 global morphology parameters are measured: centroid, radii, $C$, $A$, $M_{20}$, $D_0$, $R_I$, $m_2$ modes, $a_4$, $b/a$. Any band of `available_bands`, also one not in `selected_bands_ml`. `None` = the first band of `selected_bands_ml` (the previous behaviour). The colour-gradient parameter always compares the reddest selected band inside $r_{50}$ with the bluest selected band in the $r_{50}$–$r_{80}$ annulus, using radii measured on `morphology_band`. |
+| `bands_rgb_imaging` | The 3 bands of the RGB montages (red, green, blue). |
+| `monochrome_band` | The band of the monochrome montages. |
+
+Changing `morphology_band` changes the patch features, so patches are re-extracted and the model is retrained on the next run; an existing `predictions/` folder made with another band is refused.
 
 ---
 

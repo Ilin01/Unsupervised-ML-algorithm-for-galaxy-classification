@@ -35,16 +35,22 @@ from functools import partial
 from tqdm import tqdm
 
 
-def get_global_morphology(imgs):
+def get_global_morphology(imgs, morph_img=None):
     """Measure 10 whole-galaxy morphology parameters.
 
     Parameters
     ----------
     imgs : ndarray, shape (n_bands, H, W)
         Non-negative (already clipped at 0) images of the selected bands,
-        ordered from shortest to longest wavelength. All structural
-        measurements use the first (bluest) band; the last band is only used
-        for the colour-gradient term.
+        ordered from shortest to longest wavelength.
+    morph_img : ndarray, shape (H, W), optional
+        Non-negative image of the band chosen for the morphology
+        measurements (``morphology_band``). All structural measurements
+        (centroid, radii, C, A, M20, ...) use this image; ``None`` means the
+        first (bluest) selected band, ``imgs[0]``. The colour-gradient term
+        always compares the reddest selected band (``imgs[-1]``) inside r50
+        with the bluest selected band (``imgs[0]``) in the r50-r80 annulus,
+        with the radii measured on the morphology image.
 
     Returns
     -------
@@ -67,7 +73,7 @@ def get_global_morphology(imgs):
 
         All zeros are returned if the image has no positive flux.
     """
-    img = imgs[0]
+    img = imgs[0] if morph_img is None else morph_img
     total_light = np.sum(img)
     if total_light <= 0:
         return np.zeros(10, dtype=np.float32)
@@ -216,7 +222,8 @@ def process_patch_weighted(patch, r, bins, hist, weight_large, weight_small):
 
 
 def process_single_object_fft(args, path_data_dir, path_patch_dir, window, step,
-                              min_width, min_height, r, bins, hist, ml_band_indices):
+                              min_width, min_height, r, bins, hist, ml_band_indices,
+                              morph_band_index=None):
     """Extract all patch feature rows of one object (runs in a worker process).
 
     Parameters
@@ -238,6 +245,9 @@ def process_single_object_fft(args, path_data_dir, path_patch_dir, window, step,
         pixel counts per bin (identical for every patch, so computed once).
     ml_band_indices : list of int
         Bands (axis-0 indices of the cutout) to use.
+    morph_band_index : int or None
+        Band (axis-0 index of the cutout) on which the 10 global morphology
+        parameters are measured. ``None`` means the first selected band.
 
     Returns
     -------
@@ -278,7 +288,12 @@ def process_single_object_fft(args, path_data_dir, path_patch_dir, window, step,
         # measured on these linear-flux images; patches use a log stretch
         # (log1p) to compress the dynamic range between core and outskirts.
         raw_images = np.clip(images, 0.0, None)
-        global_morph_features = get_global_morphology(raw_images)
+        if morph_band_index is None or morph_band_index == ml_band_indices[0]:
+            morph_img = None   # the first selected band (default)
+        else:
+            morph_img = np.clip(np.asarray(stacked_array[morph_band_index], dtype=np.float64), 0.0, None)
+        global_morph_features = get_global_morphology(raw_images, morph_img=morph_img)
+        del morph_img
         images = np.log1p(raw_images)
 
         # --- Frequency weights, scaled to the size of this galaxy's cutout.
@@ -340,14 +355,14 @@ DONE_MARKER = 'PATCH_EXTRACTION_DONE.json'
 
 
 def _extraction_settings(object_ids, window_size, radial_width, patch_step,
-                         path_data_dir, ml_band_indices):
+                         path_data_dir, ml_band_indices, morph_band_index=None):
     """Everything that determines the patch files, so a rerun with different
     inputs never silently reuses old patches."""
     # The object list is stored as a SHA-256 hash of the sorted IDs rather
     # than the full list, to keep the marker file small.
     ids_sorted = sorted(str(i) for i in object_ids)
     ids_hash = hashlib.sha256('\n'.join(ids_sorted).encode()).hexdigest()
-    return {
+    settings = {
         'window_size': int(window_size),
         'radial_width': float(radial_width),
         'patch_step': float(patch_step),
@@ -356,6 +371,11 @@ def _extraction_settings(object_ids, window_size, radial_width, patch_step,
         'n_objects': len(ids_sorted),
         'object_ids_sha256': ids_hash,
     }
+    # Only recorded when it differs from the default (first selected band), so
+    # patches extracted before this option existed are still recognised.
+    if morph_band_index is not None and int(morph_band_index) != int(ml_band_indices[0]):
+        settings['morph_band_index'] = int(morph_band_index)
+    return settings
 
 
 def _chunk_pairs(path_patch_dir):
@@ -422,7 +442,8 @@ def patches_already_extracted(path_patch_dir, settings, object_ids):
             marker = json.load(f)
         # Any differing setting (window, step, bands, data dir, object list...)
         # invalidates the old patches.
-        changed = [k for k in settings if marker.get('settings', {}).get(k) != settings[k]]
+        old_settings = marker.get('settings', {})
+        changed = sorted(k for k in set(settings) | set(old_settings) if old_settings.get(k) != settings.get(k))
         if changed:
             print(f'Existing patches not reused: settings changed since extraction ({", ".join(changed)}).')
             return False
@@ -462,7 +483,7 @@ def _write_marker(marker_path, settings, n_chunks, n_patches):
 
 def patch_extractionn(path_model_dir, threads, window_size, radial_width, patch_step,
                       object_catalogue, path_data_dir, ml_band_indices,
-                      id_col='object_id', tile_col='tile_index'):
+                      id_col='object_id', tile_col='tile_index', morph_band_index=None):
     """Extract patch features for every object in the catalogue.
 
     Parameters
@@ -485,6 +506,9 @@ def patch_extractionn(path_model_dir, threads, window_size, radial_width, patch_
         Band indices to use.
     id_col, tile_col : str
         Catalogue columns with the object ID and tile index.
+    morph_band_index : int or None
+        Band (axis-0 index of the cutout) used for the 10 global morphology
+        parameters; ``None`` means the first selected band.
 
     Returns
     -------
@@ -502,7 +526,7 @@ def patch_extractionn(path_model_dir, threads, window_size, radial_width, patch_
 
     # Skip everything if these exact settings were already extracted.
     settings = _extraction_settings(object_ids, window_size, radial_width, patch_step,
-                                    path_data_dir, ml_band_indices)
+                                    path_data_dir, ml_band_indices, morph_band_index)
     marker_path = os.path.join(path_patch_dir, DONE_MARKER)
     if patches_already_extracted(path_patch_dir, settings, object_ids):
         return False
@@ -544,7 +568,8 @@ def patch_extractionn(path_model_dir, threads, window_size, radial_width, patch_
         r=r,
         bins=bins,
         hist=hist,
-        ml_band_indices=ml_band_indices
+        ml_band_indices=ml_band_indices,
+        morph_band_index=morph_band_index
     )
 
     # --- Parallel extraction: each worker writes one temp_<id>.npz per object.

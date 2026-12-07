@@ -45,7 +45,7 @@ import numpy as np
 
 # Model / run identifier. Used to name the output directory (model_<run_number>)
 # and to tag log messages and output files, so several runs can coexist.
-run_number = '54'
+run_number = '55'
 
 # Paths to main, model, and cutout directories
 path_main_dir = '/path/to/output_dir/'
@@ -79,6 +79,11 @@ bands_rgb_imaging = ['H', 'J', 'Y']
 
 # Specific band chosen for the monochrome image montage
 monochrome_band = 'VIS'
+
+# Band on which the 10 global morphology parameters (C, A, M20, b/a, ...) are measured.
+# Any band of available_bands; None = the first band of selected_bands_ml (the default).
+# The colour-gradient parameter always compares the reddest and bluest selected bands.
+morphology_band = 'VIS'
 # ------------------------------------
 
 # Input catalogue(s). Any of:
@@ -132,6 +137,7 @@ if __name__ == '__main__':
         selected_bands_ml=selected_bands_ml,
         bands_rgb_imaging=bands_rgb_imaging,
         monochrome_band=monochrome_band,
+        morphology_band=morphology_band,
         threads=CPUs,
         run_number=run_number,
         patch_size=patch_size,

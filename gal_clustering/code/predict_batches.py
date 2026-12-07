@@ -215,6 +215,14 @@ def _prediction_arrays(pred, files, id_col, tile_col, ra_col, empty_from):
     return arrays
 
 
+def _morph_setting(morph_band_index, ml_band_indices):
+    """The morphology band for run markers; empty for the default (first
+    selected band), so markers written before this option existed still match."""
+    if morph_band_index is None or int(morph_band_index) == int(ml_band_indices[0]):
+        return {}
+    return {'morph_band_index': int(morph_band_index)}
+
+
 def _check_plan(pred_dir, plan):
     """Refuse to mix batch files from a different model or batch layout."""
     path = os.path.join(pred_dir, PLAN_FILE)
@@ -225,7 +233,7 @@ def _check_plan(pred_dir, plan):
         if old != plan and existing:
             raise RuntimeError(
                 f"{pred_dir} holds predictions from a different fitted model or batch layout "
-                f"(changed: {[k for k in plan if old.get(k) != plan[k]]}). "
+                f"(changed: {sorted(k for k in set(plan) | set(old) if old.get(k) != plan.get(k))}). "
                 "Move or delete that folder, then run again.")
     elif existing:
         raise RuntimeError(f"{pred_dir} holds prediction files of unknown origin. Move or delete them, then run again.")
@@ -237,7 +245,8 @@ def _check_plan(pred_dir, plan):
 def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, window_size,
                           radial_width, patch_step, path_data_dir, ml_band_indices,
                           ra_step_deg=10.0, max_batch_galaxies=500_000, mem=None,
-                          id_col='object_id', tile_col='tile_index', ra_col='RA'):
+                          id_col='object_id', tile_col='tile_index', ra_col='RA',
+                          morph_band_index=None):
     """Label every galaxy of ``index`` (from ``build_catalogue_index``) batch by batch.
 
     Writes one ``.npz`` per batch and a ``predictions_manifest_model_<run>.csv``
@@ -262,6 +271,7 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
         'path_data_dir': os.path.abspath(path_data_dir),
         # Version 2: prediction files hold every catalogue column.
         'prediction_format': 2,
+        **_morph_setting(morph_band_index, ml_band_indices),
     })
 
     has_tile = 'tile_index' in index.columns
@@ -303,7 +313,8 @@ def predict_in_ra_batches(index, files, path_model_dir, run_number, threads, win
             path_model_dir=work_dir, threads=threads, window_size=window_size,
             radial_width=radial_width, patch_step=patch_step, object_catalogue=batch,
             path_data_dir=path_data_dir, ml_band_indices=ml_band_indices,
-            id_col='object_id', tile_col='tile_index' if has_tile else None)
+            id_col='object_id', tile_col='tile_index' if has_tile else None,
+            morph_band_index=morph_band_index)
 
         ids_parts, word_parts, bad = [], [], []
         patch_dir = os.path.join(work_dir, 'patches')

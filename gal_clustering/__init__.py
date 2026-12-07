@@ -76,7 +76,7 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
                  quality_flag_val=None, mass_min=None, mass_max=None, z_min=None, z_max=None,
                  montage_max_workers=24, measure_ram=False, mode='full', ra_col='RA',
                  train_subset_size=None, subset_seed=42, ra_step_deg=10.0,
-                 max_batch_galaxies=500_000, train_montages=True):
+                 max_batch_galaxies=500_000, train_montages=True, morphology_band=None):
     """Run the unsupervised galaxy-classification pipeline.
 
     ``catalog_path`` may be one .csv/.npz file, a list/tuple of .npz files, a
@@ -93,6 +93,10 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
     at most ``max_batch_galaxies`` per batch), one output file per batch in
     ``<path_model_dir>/predictions/``. It returns the training catalogue with
     labels, or ``None`` if a finished training run was reused.
+
+    ``morphology_band`` is the band (one of ``available_bands``) on which the
+    10 global morphology parameters are measured. ``None`` (default) uses the
+    first entry of ``selected_bands_ml``, as before.
 
     If ``measure_ram`` is True, the memory of the main process and its workers is
     sampled in the background, logged after every stage (and prediction batch)
@@ -124,6 +128,8 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
             raise ValueError(f"RGB band '{b}' not found in available_bands.")
     if monochrome_band not in available_bands:
         raise ValueError(f"Monochrome band '{monochrome_band}' not found in available_bands.")
+    if morphology_band is not None and morphology_band not in available_bands:
+        raise ValueError(f"Morphology band '{morphology_band}' not found in available_bands ({available_bands}).")
 
     # Validate the run mode
     if mode not in ('full', 'train_and_predict'):
@@ -143,6 +149,10 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
     ml_band_indices = [available_bands.index(b) for b in selected_bands_ml]
     rgb_band_indices = [available_bands.index(b) for b in bands_rgb_imaging]
     mono_band_index = available_bands.index(monochrome_band)
+    # Band for the 10 global morphology parameters (default: first selected ML band).
+    morph_band_index = available_bands.index(morphology_band if morphology_band is not None
+                                             else selected_bands_ml[0])
+    print(f'Global morphology parameters measured on band: {available_bands[morph_band_index]}')
 
     # Resolve CPU count
     if threads is None or threads == 0 or threads == 'all':
@@ -201,7 +211,8 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
                     path_data_dir=path_data_dir,
                     ml_band_indices=ml_band_indices,
                     id_col=id_col,
-                    tile_col=tile_col
+                    tile_col=tile_col,
+                    morph_band_index=morph_band_index
                 )
                 if extracted:
                     print(f'model {run_number}: PATCH EXTRACTION FINISHED')
@@ -303,6 +314,9 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
                 'ml_band_indices': [int(b) for b in ml_band_indices],
                 'path_data_dir': os.path.abspath(path_data_dir),
             }
+            # Recorded only for a non-default band, so older markers still match.
+            if morph_band_index != ml_band_indices[0]:
+                train_settings['morph_band_index'] = int(morph_band_index)
             previous = None
             if os.path.exists(marker_path):
                 with open(marker_path) as f:
@@ -329,7 +343,8 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
                     index, files, path_model_dir, run_number, threads, window_size,
                     radial_width, patch_step, path_data_dir, ml_band_indices,
                     ra_step_deg=ra_step_deg, max_batch_galaxies=max_batch_galaxies, mem=mem,
-                    id_col=id_col, tile_col=tile_col, ra_col=ra_col)
+                    id_col=id_col, tile_col=tile_col, ra_col=ra_col,
+                    morph_band_index=morph_band_index)
                 del index
                 gc.collect()
 
