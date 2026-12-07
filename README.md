@@ -71,7 +71,7 @@ All band names refer to entries of `available_bands` (the order of the bands in 
 | Setting | Used for |
 |---|---|
 | `selected_bands_ml` | Bands whose patch power spectra form the ML features (at least 2). |
-| `morphology_band` | Band on which the 10 global morphology parameters are measured: centroid, radii, $C$, $A$, $M_{20}$, $D_0$, $R_I$, $m_2$ modes, $a_4$, $b/a$. Any band of `available_bands`, also one not in `selected_bands_ml`. `None` = the first band of `selected_bands_ml` (the previous behaviour). The colour-gradient parameter always compares the reddest selected band inside $r_{50}$ with the bluest selected band in the $r_{50}$–$r_{80}$ annulus, using radii measured on `morphology_band`. |
+| `morphology_band` | Band on which the 10 global morphology parameters are measured: centroid, radii, $C$, $A$, $M_{20}$, $D_0$, $R_I$, $m_2$ modes, $a_4$, $b/a$. Any band of `available_bands`, also one not in `selected_bands_ml`. `None` = the first band of `selected_bands_ml` (the previous behaviour). The colour-gradient parameter always compares the reddest selected band inside $r_{50}$ with the bluest selected band in the annulus between $r_{50}$ and $r_{80}$, using radii measured on `morphology_band`. |
 | `bands_rgb_imaging` | The 3 bands of the RGB montages (red, green, blue). |
 | `monochrome_band` | The band of the monochrome montages. |
 
