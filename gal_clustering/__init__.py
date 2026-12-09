@@ -28,6 +28,8 @@ Start with ``run_classify`` below: it calls one module per stage.
     code/create_kmeans_model.py       Stage 6  SVD, L2 norm, silhouette sweep, final K-Means
     code/image_montage.py             Stage 7  per-cluster image montages
     code/predict_batches.py           Stage 8  (train_and_predict) label all galaxies in RA batches
+    code/refine_blends.py             Stage 9  (refine) re-cluster marked clusters: star blends / pairs / interacting
+    code/refine_measure.py                     image measurements and empirical PSF for Stage 9
     memory_monitor.py                 optional RAM logging (measure_ram=True)
     code/deblend_objects.py           stand-alone cutout cleaning tool, not called here
 
@@ -77,6 +79,7 @@ from image_montage import image_montage                   # 7. per-cluster image
 from catalogue_io import (load_and_filter_catalog,         # catalogue input (one or many files)
                           build_catalogue_index, sample_training_rows, materialize_rows)
 from predict_batches import predict_in_ra_batches          # RA-batched prediction
+from refine_blends import run_refine                       # mode='refine': blend / interaction re-clustering
 
 
 def _format_duration(seconds):
@@ -96,7 +99,9 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
                  quality_flag_val=None, mass_min=None, mass_max=None, z_min=None, z_max=None,
                  montage_max_workers=24, measure_ram=False, mode='full', ra_col='RA',
                  train_subset_size=None, subset_seed=42, ra_step_deg=10.0,
-                 max_batch_galaxies=500_000, train_montages=True, morphology_band=None):
+                 max_batch_galaxies=500_000, train_montages=True, morphology_band=None,
+                 refine_clusters=None, refine_train_size=None, refine_k_level1=(5, 30),
+                 refine_k_level2=(5, 30)):
     """Run the unsupervised galaxy-classification pipeline.
 
     ``catalog_path`` may be one .csv/.npz file, a list/tuple of .npz files, a
@@ -113,6 +118,16 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
     at most ``max_batch_galaxies`` per batch), one output file per batch in
     ``<path_model_dir>/predictions/``. It returns the training catalogue with
     labels, or ``None`` if a finished training run was reused.
+
+    ``mode='refine'`` runs only the refinement step on a finished run in
+    ``path_model_dir`` (made with 'full' or 'train_and_predict'): the galaxies
+    of the clusters listed in ``refine_clusters`` are measured again and
+    re-clustered in two levels (star blends first, then interaction / pair
+    groups) into ``final_morph_clust<run>_refined.npz`` (see
+    ``code/refine_blends.py``). For a train_and_predict run the model is fitted
+    on ``refine_train_size`` of them (``subset_seed``) and labels all of them.
+    ``refine_k_level1`` / ``refine_k_level2`` are the (min, max) numbers of
+    groups tried at each level.
 
     ``morphology_band`` is the band (one of ``available_bands``) on which the
     10 global morphology parameters are measured. ``None`` (default) uses the
@@ -152,8 +167,16 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
         raise ValueError(f"Morphology band '{morphology_band}' not found in available_bands ({available_bands}).")
 
     # Validate the run mode
-    if mode not in ('full', 'train_and_predict'):
-        raise ValueError(f"mode must be 'full' or 'train_and_predict', not {mode!r}.")
+    if mode not in ('full', 'train_and_predict', 'refine'):
+        raise ValueError(f"mode must be 'full', 'train_and_predict' or 'refine', not {mode!r}.")
+    if mode == 'refine':
+        if not refine_clusters:
+            raise ValueError("mode='refine' needs refine_clusters: the cluster labels to refine.")
+        if refine_train_size is not None and int(refine_train_size) < 100:
+            raise ValueError('refine_train_size must be at least 100 (or None for all marked galaxies).')
+        for kr in (refine_k_level1, refine_k_level2):
+            if len(kr) != 2 or int(kr[0]) < 2 or int(kr[1]) < int(kr[0]):
+                raise ValueError('refine_k_level1 / refine_k_level2 must be (min, max) with 2 <= min <= max.')
     if mode == 'train_and_predict':
         if ra_col is None:
             raise ValueError("ra_col must be set for mode='train_and_predict'.")
@@ -297,7 +320,17 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
                     )
             return obj_catalogue
 
-        if mode == 'full':
+        if mode == 'refine':
+            # ---- Stage 9: re-cluster the marked clusters (blends / interactions) ----
+            with stage("Stage 9: Blend / Interaction Refinement"):
+                run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threads,
+                           catalog_path, id_col, available_bands, rgb_band_indices, mono_band_index,
+                           refine_train_size=refine_train_size, subset_seed=subset_seed,
+                           k_level1=refine_k_level1, k_level2=refine_k_level2,
+                           montage_max_workers=montage_max_workers)
+            obj_catalogue = None
+
+        elif mode == 'full':
             # ---- Stage 0: select the objects to classify --------------------------
             with stage("Stage 0: Catalogue Load & Filter"):
                 object_catalogue = load_and_filter_catalog(catalog_path=catalog_path, **cuts)

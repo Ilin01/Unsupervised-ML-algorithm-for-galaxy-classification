@@ -90,6 +90,8 @@ Set `mode` in `ml_script.py`:
 | Outputs | see [Outputs](#outputs) | see [Outputs](#outputs) |
 | Montages | all clusters | for the training sample, if `train_montages = True` |
 
+A third mode, `mode = "refine"`, re-clusters the galaxies of clusters you mark as blended or interacting; see [below](#mode--refine-blend--interaction-refinement).
+
 ### `mode = "train_and_predict"`
 
 1. **Training.** The selected galaxies of every catalogue are indexed (only ID, tile, RA and cut columns are read). `train_subset_size` of them (must be > 500) are drawn at random with `subset_seed`, and Stages 1–6 run on that sample exactly as in `full` mode. All fitted parameters (PCA projection, standardisation, K-Means codebook nodes, HAC word labels, TF-IDF weights, SVD components, final K-Means model and silhouette centroids) are saved in `fitted_model/`. A `TRAINING_DONE.json` marker records the settings and training IDs; rerunning with the same settings reuses the fitted model instead of training again.
@@ -106,6 +108,28 @@ subset_seed = 42                # seed of the training sample
 ra_step_deg = 10.0              # width of each RA slice (degrees)
 max_batch_galaxies = 500_000    # larger RA slices are split into parts
 train_montages = True           # montages for the training sample
+```
+
+
+### `mode = "refine"` (blend / interaction refinement)
+
+An optional extra step, run **after** `full` or `train_and_predict`, once you have looked at the montages. Put the cluster numbers you found to be blended or interacting in `refine_clusters`. Their galaxies are re-clustered on new measurements taken from the images only (no catalogue information), to separate **blends with stars**, **galaxy pairs / blends**, and **interacting galaxies** (tidal tails, bridges, distorted pairs). Stages 1–8 are not rerun. The step reads `final_morph_clust<run>.npz` (full) or the `predictions/` batches (train_and_predict); which one is detected automatically.
+
+1. **Empirical PSF.** Euclid PSF models are not used. Unsaturated point-like companions with S/N ≥ 50 are picked from the stellar locus of the FWHM distribution, and their median stack is used as the PSF of each band.
+2. **Components.** Inside the 1σ cutout mask, the VIS image is segmented into the target and its companions (detection at 3σ, deblending, and a watershed so every masked pixel belongs to one component). Small edge fragments are merged into their neighbour, and clumps inside the target's $r_{80}$ ellipse holding less than 5 % of its flux stay part of the target.
+3. **Star test** of each companion (up to 6, brightest first), against the PSF: point-source vs. extended fit (`size_ratio`, `psf_likeness`), core concentration relative to the PSF, diffraction-spike power, colour-ring index (the VIS/NIR width ratio of a star follows the PSF ratio), saturated flat-core size (only for peaks ≥ 100σ), and colour.
+4. **Interaction measurements** on VIS with star-like companions subtracted: target asymmetry (total, outer, shape) with other components excluded symmetrically; tidal structures in the residual of the 180° rotation outside $r_{80}$ (area, flux, elongation, length); lopsidedness ($a_1$) and centre shift; for the main galaxy companion its separation, flux ratio, tidal index, a bridge ratio (light between the pair over the sum of the two mirrored profiles), aligned $a_1$/$a_2$ modes and colour difference.
+5. **Two-level K-Means.** Level 1 clusters the galaxies on the star measurements of their most star-like companion. A level-1 group is a **star group** if its median `size_ratio` < 1.3 and median ring index > 0.7, or its median flat-core size ≥ 3 px. Its members whose own companion passed the star test keep that group. All other galaxies are clustered at level 2 on the interaction measurements. Each level's number of groups is chosen by the silhouette score; star groups are numbered first.
+6. In `train_and_predict` mode the model is fitted on `refine_train_size` randomly drawn marked galaxies (`subset_seed`), all marked galaxies are labelled, and the model is kept in `fitted_model/refine_model.npz`, so later runs with the same settings label new galaxies with the same groups. In `full` mode all marked galaxies are used and the model is not kept.
+
+Measurements are written in chunks to a temporary `_refine_work_<run>/` folder, so an interrupted run resumes where it stopped; the folder is deleted at the end. A rerun with identical settings and galaxies is skipped. Expect roughly 0.2–1 s per galaxy and core, so use Slurm for large samples.
+
+```python
+mode = 'refine'
+refine_clusters = [85, 87, 88]  # clusters you labelled as blended / interacting
+refine_train_size = 200_000     # train_and_predict only: galaxies the refinement model is fitted on
+refine_k_level1 = (5, 30)       # numbers of groups tried at level 1 (star blends)
+refine_k_level2 = (5, 30)       # numbers of groups tried at level 2 (pairs / interactions)
 ```
 
 ---
@@ -181,6 +205,25 @@ import glob, numpy as np, pandas as pd
 parts = [dict(np.load(f, allow_pickle=True)) for f in sorted(glob.glob('model_<run>/predictions/predictions_model_*.npz'))]
 labels = pd.concat([pd.DataFrame(p) for p in parts], ignore_index=True)
 ```
+
+### `mode = "refine"`
+
+```
+model_<run>/
+├── final_morph_clust<run>_refined.npz            # the single data product (one row per marked galaxy)
+├── silhouette_curve_refined_level1_model_<run>.png
+├── silhouette_curve_refined_level2_model_<run>.png
+├── refined_group_summary_model_<run>.png         # median measurements per refined group
+├── refined_psf_check_model_<run>.png             # empirical PSF per band and its FWHM selection
+├── montage_<run>_refined_<style>/group_<G>_<style>.png   # styles: rgb, mono, unsharp_large, unsharp_small, lsb
+└── fitted_model/refine_model.npz                 # train_and_predict only
+```
+
+| File | Content |
+|---|---|
+| `final_morph_clust<run>_refined.npz` | `object_id`, `orig_label` (main cluster), `refined_label`, `refined_silhouette` (within the refined grouping; the original silhouette is not kept), `features` (float32, `(n_galaxies, 36)`, the refinement measurements), `feature_names`, **every column of the input catalogue** (a clashing name is stored as `catalogue_<name>`), and `refine_settings` (JSON text). Galaxies whose cutout could not be measured have `refined_label = -1`. |
+| montages | Per refined group: the 10 highest-silhouette galaxies, 10 random (seeded) middle ones and the 10 lowest (all members for groups smaller than 30). The title marks star groups and level-2 groups; the companion the label is based on is circled in yellow (not in `lsb`). The `lsb` style is an inverted log stretch of VIS from the 1σ level, to show tails and bridges. |
+| `refined_group_summary_model_<run>.png` | Median of the key measurements per refined group, coloured by distance from the overall median, to help name the groups. |
 
 ---
 

@@ -118,12 +118,25 @@ z_max = 0.5
 #                       files, save it in <path_model_dir>/fitted_model/, then
 #                       label every selected galaxy in RA batches, one output file
 #                       per batch in <path_model_dir>/predictions/.
+# 'refine'            : after a finished 'full' or 'train_and_predict' run of the same
+#                       run_number, re-cluster the galaxies of the clusters listed in
+#                       refine_clusters (blended / interacting ones) on new image
+#                       measurements, separating star blends, galaxy pairs and
+#                       interacting systems -> final_morph_clust<run>_refined.npz.
+#                       Stages 1-8 are not repeated.
 mode = 'full'
 train_subset_size = 1_000_000   # train_and_predict: galaxies in the training sample (must be > 500)
 subset_seed = 42                # train_and_predict: seed of the training sample
 ra_step_deg = 10.0              # train_and_predict: width of each RA slice in degrees
 max_batch_galaxies = 500_000    # train_and_predict: larger RA slices are split into parts of at most this many galaxies
 train_montages = True           # train_and_predict: also draw Stage 7 montages for the training sample
+
+# --- Refinement (mode = 'refine') ---
+refine_clusters = []            # labels of the clusters to refine, e.g. [85, 87, 88]
+refine_train_size = 200_000     # train_and_predict runs: marked galaxies used to fit the refinement (seed: subset_seed);
+                                # the fitted model then labels all marked galaxies. Ignored for 'full' runs (all are used).
+refine_k_level1 = (5, 30)       # numbers of groups tried at level 1 (star blends); >= 5 lets saturated stars form their own groups
+refine_k_level2 = (5, 30)       # numbers of groups tried at level 2 (pairs / interactions)
 
 # Run classification pipeline
 # (The __main__ guard is required because the pipeline uses multiprocessing:
@@ -162,5 +175,9 @@ if __name__ == '__main__':
         subset_seed=subset_seed,
         ra_step_deg=ra_step_deg,
         max_batch_galaxies=max_batch_galaxies,
-        train_montages=train_montages
+        train_montages=train_montages,
+        refine_clusters=refine_clusters,
+        refine_train_size=refine_train_size,
+        refine_k_level1=refine_k_level1,
+        refine_k_level2=refine_k_level2
     )

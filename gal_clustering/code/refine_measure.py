@@ -1,0 +1,889 @@
+"""
+Image measurements for the blend / interaction refinement (``mode='refine'``).
+
+Every marked galaxy is described by one fixed-length vector of image
+measurements that separate three situations the main clustering mixes up:
+
+* a star overlapping the galaxy ("star blend");
+* another galaxy next to it, with no visible sign of interaction (a chance
+  projection, or a pair that has not started to distort yet);
+* an interacting system: tails, bridges, one-sided distortion, or a merger
+  remnant with tidal debris.
+
+Only the cutout is used (no catalogue information). The cutouts are assumed to
+be masked at 1 sigma on VIS (``deblend_objects.py``): pixels outside the
+central connected region are 0, so every companion in a cutout touches the
+target at that level, and the lowest VIS value inside the mask equals the
+noise sigma (sky-subtracted images).
+
+Per galaxy (``measure_galaxy``)
+-------------------------------
+1. Noise sigma = lowest VIS value inside the mask. Mask cleaned of single-pixel
+   spurs (a pixel needs >= 3 of its 8 neighbours in the mask), holes filled,
+   islands < 5 px removed.
+2. Components: VIS smoothed by a 1 px Gaussian, sources detected at 3 sigma
+   (>= 5 px) and split with ``photutils`` ``deblend_sources``; every masked
+   pixel is then given to a component by a watershed. The component at the
+   cutout centre is the target. A component inside the target's r80 ellipse
+   holding < 5% of the target flux is a clump of the target, not a companion.
+3. Star test of each companion (up to 6 brightest), against the empirical PSF:
+   size_ratio, psf_likeness, core_conc, spike_power, ring_index, n_flat, colour.
+   The star block describes the brightest companion that passed the test, or
+   else the most point-like one.
+   Companions that look like stars have their PSF model subtracted.
+4. Target measurements, with every companion excluded symmetrically (a pixel
+   counts only if it and its 180-degree partner both belong to the target or
+   to the empty background): rotational, outer and shape asymmetry, tidal
+   structures in the non-symmetric residual I - I_rot, lopsidedness, centre
+   shift.
+5. Pair measurements for the galaxy companion with the largest tidal index
+   Theta = log10(F_c/F_t) - 3 log10(d/r50_t): bridge light compared with the
+   sum of the two galaxies' mirrored profiles, distortion aligned with the
+   companion, both galaxies' asymmetries, colour difference.
+
+The PSF (one 25x25 stamp per band) is built from the data by
+``build_empirical_psf`` from bright, compact, unsaturated companions.
+"""
+import os
+import numpy as np
+import pandas as pd
+from scipy import ndimage
+from scipy.optimize import minimize
+from skimage.segmentation import watershed
+from photutils.segmentation import detect_sources, deblend_sources
+
+# ---- tunable constants (all in pixels or units of the noise sigma) ----
+SMOOTH = 1.5              # Gaussian sigma (px) applied to VIS before detection
+DET_NSIGMA = 3.0          # detection threshold on the smoothed VIS image
+DET_NPIX = 5              # minimum source area
+DEBLEND_NLEVELS = 32
+DEBLEND_CONTRAST = 0.03   # smaller = split more aggressively (0.005 cuts spiral arms into pieces)
+FRAG_MIN_NPIX = 15        # smaller components (or peak < FRAG_MIN_SNR) are edge-noise fragments
+FRAG_MIN_SNR = 5.0
+CLUMP_FLUX_FRAC = 0.05    # companions inside the target's r80 below this flux fraction are clumps
+MAX_STAR_TESTS = 6        # star test on the N brightest companions
+PSF_HALF = 12             # PSF / star-test stamps are (2*PSF_HALF+1)^2 = 25x25 px
+STAR_SIZE_MAX = 1.3       # provisional star: size_ratio below this ...
+STAR_RING_MIN = 0.7       # ... and ring_index above this (or not measurable)
+STAR_CORE_MIN = 0.85      # ... and core concentration >= this fraction of the PSF's own
+STAR_NFLAT_MIN = 3        # or a flat (saturated) core of at least this many pixels
+SAT_MIN_SNR = 100         # ... counted only for peaks this far above the noise (saturation needs a bright source)
+RING_MIN_SNR = 10.0       # ring_index only for companions with peak >= this * sigma
+TIDAL_SMOOTH = 2.0        # Gaussian smoothing of the residual for tidal structures
+TIDAL_NSIGMA = 3.0
+TIDAL_MIN_AREA = 20       # px, and at least TIDAL_MIN_FRAC of the target area
+TIDAL_MIN_FRAC = 0.02
+ASYM_MAX_EXCL = 0.5       # asymmetries unreliable if more of the target is excluded
+CENTRE_SEARCH = 4         # asymmetry centre search: +/- this many half-pixel steps
+
+# Names of the measurement vector, in order. The prefix says which block a
+# feature belongs to: n_ counts, t_ target alone, s_ most star-like companion,
+# p_ chosen galaxy companion (pair), f_ flags.
+FEATURE_NAMES = (
+    'n_components', 'n_star_like', 'n_galaxy_comp',
+    't_A', 't_A_outer', 't_A_shape', 't_excl_frac', 't_tidal_area', 't_tidal_flux',
+    't_tidal_elong', 't_tidal_length', 't_a1', 't_shift',
+    's_size_ratio', 's_psf_likeness', 's_core_conc', 's_spike_power', 's_ring_index',
+    's_n_flat', 's_colour', 's_sep', 's_flux_ratio',
+    'p_sep', 'p_flux_ratio', 'p_theta', 'p_bridge', 'p_a1_align', 'p_a2_align',
+    'p_shift_par', 'p_A_max', 'p_A_shape_max', 'p_dcolour',
+    'f_has_companion', 'f_has_gal_comp', 'f_ring_measured', 'f_asym_ok',
+)
+N_FEATURES = len(FEATURE_NAMES)
+FI = {n: i for i, n in enumerate(FEATURE_NAMES)}
+# Extra per-galaxy numbers kept only for the montages (circle the companion):
+# x, y, radius of the star-block companion and of the pair-block companion.
+N_META = 6
+
+
+def cutout_path(path_data_dir, obj_id, tile_id):
+    """Same lookup as the patch extractor: tile_<t>/<id>.npy, else <id>.npy."""
+    if isinstance(tile_id, (float, np.floating)) and np.isfinite(tile_id) and float(tile_id).is_integer():
+        tile_id = int(tile_id)              # 102006993.0 -> tile_102006993
+    if tile_id is not None and not pd.isna(tile_id):
+        p = os.path.join(path_data_dir, f"tile_{tile_id}", f"{obj_id}.npy")
+        if os.path.exists(p):
+            return p
+    return os.path.join(path_data_dir, f"{obj_id}.npy")
+
+
+# --------------------------------------------------------------------------
+# Small image helpers
+# --------------------------------------------------------------------------
+def noise_sigma(vis, mask):
+    """Noise sigma: the lowest VIS value inside the 1-sigma mask."""
+    vals = vis[mask]
+    s = float(vals.min()) if vals.size else np.nan
+    if not np.isfinite(s) or s <= 0:
+        # Fallback: neighbouring-pixel differences inside the mask.
+        d = (vis[:, 1:] - vis[:, :-1])[mask[:, 1:] & mask[:, :-1]]
+        s = 1.4826 * float(np.median(np.abs(d - np.median(d)))) / np.sqrt(2) if d.size else np.nan
+    return s
+
+
+def clean_mask(mask):
+    """Remove one-pixel spurs and tiny islands from the speckled mask edge,
+    keeping structures at least 2 px wide (thin tails survive)."""
+    m = mask.copy()
+    nb = ndimage.convolve(m.astype(np.int16), np.ones((3, 3), np.int16), mode='constant') - m
+    m &= nb >= 3
+    m = ndimage.binary_fill_holes(m)
+    lab, n = ndimage.label(m)
+    if n > 1:
+        sizes = ndimage.sum(m, lab, np.arange(1, n + 1))
+        m = np.isin(lab, 1 + np.flatnonzero(sizes >= 5))
+    return m
+
+
+def stamp(img, cy, cx, half=PSF_HALF, fill=np.nan):
+    """(2*half+1)^2 stamp centred on integer pixel (cy, cx); outside -> fill."""
+    H, W = img.shape
+    out = np.full((2 * half + 1, 2 * half + 1), fill, dtype=np.float64)
+    y0, y1 = cy - half, cy + half + 1
+    x0, x1 = cx - half, cx + half + 1
+    sy0, sx0 = max(y0, 0), max(x0, 0)
+    sy1, sx1 = min(y1, H), min(x1, W)
+    if sy1 > sy0 and sx1 > sx0:
+        out[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = img[sy0:sy1, sx0:sx1]
+    return out
+
+
+def gaussian_fwhm(st):
+    """FWHM (px) of a circular 2D Gaussian + constant fitted to a stamp
+    (NaN pixels ignored). Used for the PSF and the stellar-locus selection."""
+    n = st.shape[0]
+    yy, xx = np.indices(st.shape) - n // 2
+    ok = np.isfinite(st)
+    if ok.sum() < 20:
+        return np.nan
+    v, y, x = st[ok], yy[ok], xx[ok]
+
+    def cost(p):
+        dy, dx, s = p
+        s = max(s, 0.3)
+        g = np.exp(-((y - dy) ** 2 + (x - dx) ** 2) / (2 * s * s))
+        A = np.stack([g, np.ones_like(g)], 1)
+        c, *_ = np.linalg.lstsq(A, v, rcond=None)
+        r = v - A @ c
+        return r @ r
+    res = minimize(cost, (0.0, 0.0, 1.0), method='Nelder-Mead',
+                   options={'xatol': 0.01, 'fatol': 1e-12, 'maxfev': 300})
+    return 2.3548 * max(res.x[2], 0.3)
+
+
+def _psf_model(psf, dy, dx, s):
+    """PSF broadened by a Gaussian of sigma s (px) and shifted by (dy, dx)."""
+    k = psf if s <= 0.05 else ndimage.gaussian_filter(psf, s, mode='constant')
+    if dy or dx:
+        k = ndimage.shift(k, (dy, dx), order=1, mode='constant')
+    return k
+
+
+def fit_point_extended(data, w, psf, extended):
+    """Fit flux * PSF(shifted [, broadened]) + plane to a stamp.
+
+    ``w`` are weights (0 = ignore pixel). The flux and the plane are solved
+    linearly for every trial shift / width, so the optimiser only searches
+    2 (point) or 3 (extended) parameters. Returns (chi2, dof, params, coef).
+    """
+    n = data.shape[0]
+    yy, xx = np.indices(data.shape) - n // 2
+    sel = w > 0
+    if sel.sum() < 15:
+        return np.nan, 0, None, None
+    sw = np.sqrt(w[sel])
+    b = data[sel] * sw
+    one, xs, ys = np.ones(sel.sum()), xx[sel] / n, yy[sel] / n
+
+    def solve(p):
+        dy, dx = np.clip(p[0], -2, 2), np.clip(p[1], -2, 2)
+        s = float(np.clip(p[2], 0, 8)) if extended else 0.0
+        k = _psf_model(psf, dy, dx, s)[sel]
+        A = np.stack([k, one, xs, ys], 1) * sw[:, None]
+        c, *_ = np.linalg.lstsq(A, b, rcond=None)
+        r = b - A @ c
+        return r @ r, c, (dy, dx, s)
+    x0 = (0.0, 0.0, 1.0) if extended else (0.0, 0.0)
+    res = minimize(lambda p: solve(p)[0], x0, method='Nelder-Mead',
+                   options={'xatol': 0.02, 'fatol': 1e-9, 'maxfev': 200})
+    chi2, coef, params = solve(res.x)
+    dof = max(int(sel.sum()) - (7 if extended else 6), 1)
+    return chi2, dof, params, coef
+
+
+def spike_power(img, valid, cy, cx, r_in, r_out):
+    """Strength of diffraction spikes around (cy, cx).
+
+    Pixels in the ring r_in..r_out are divided by the median at their radius
+    (removing the radial fall-off), averaged in 72 angle bins, and the m = 0..2
+    Fourier terms (smooth galaxy light on one side) are removed. The result is
+    the largest remaining amplitude for m = 4..12 (Euclid's three struts give
+    six spikes, but the exact pattern is not assumed)."""
+    H, W = img.shape
+    r_out = int(np.ceil(r_out))
+    y0, y1, x0, x1 = max(cy - r_out, 0), min(cy + r_out + 1, H), max(cx - r_out, 0), min(cx + r_out + 1, W)
+    sub, ok = img[y0:y1, x0:x1], valid[y0:y1, x0:x1]
+    yy, xx = np.indices(sub.shape)
+    yy, xx = yy + y0 - cy, xx + x0 - cx
+    r = np.hypot(yy, xx)
+    sel = ok & (r >= r_in) & (r < r_out)
+    if sel.sum() < 50:
+        return np.nan
+    rb = r[sel].astype(int)
+    v = sub[sel]
+    med = np.zeros(rb.max() + 1)
+    for k in np.unique(rb):
+        med[k] = np.median(v[rb == k])
+    good = med[rb] > 0
+    if good.sum() < 50:
+        return np.nan
+    v = v[good] / med[rb[good]]
+    th = np.arctan2(yy[sel][good], xx[sel][good])
+    tb = ((th + np.pi) / (2 * np.pi) * 72).astype(int) % 72
+    cnt = np.bincount(tb, minlength=72)
+    prof = np.where(cnt > 0, np.bincount(tb, v, minlength=72) / np.maximum(cnt, 1), np.nan)
+    if np.isnan(prof).mean() > 0.3:
+        return np.nan
+    prof = np.where(np.isnan(prof), np.nanmean(prof), prof)
+    F = np.fft.rfft(prof - prof.mean()) / 36.0
+    F[:3] = 0
+    return float(np.max(np.abs(F[4:13])) / max(prof.mean(), 1e-6))
+
+
+# --------------------------------------------------------------------------
+# Components
+# --------------------------------------------------------------------------
+def _moments(img, sel, yy, xx):
+    """Flux, centroid, axis ratio q and position angle of the light in ``sel``."""
+    v = np.clip(img[sel], 0, None)
+    F = v.sum()
+    if F <= 0:
+        return 0.0, np.nan, np.nan, 1.0, 0.0
+    cy, cx = (v * yy[sel]).sum() / F, (v * xx[sel]).sum() / F
+    dy, dx = yy[sel] - cy, xx[sel] - cx
+    myy, mxx, mxy = (v * dy * dy).sum() / F, (v * dx * dx).sum() / F, (v * dx * dy).sum() / F
+    t1, t2 = (mxx + myy) / 2, np.sqrt(((mxx - myy) / 2) ** 2 + mxy ** 2)
+    q = np.sqrt(max(t1 - t2, 1e-6) / max(t1 + t2, 1e-6))
+    pa = 0.5 * np.arctan2(2 * mxy, mxx - myy)
+    return float(F), float(cy), float(cx), float(q), float(pa)
+
+
+def _ell_radius(yy, xx, cy, cx, q, pa):
+    """Elliptical radius (semi-major axis units) about (cy, cx)."""
+    dx, dy = xx - cx, yy - cy
+    c, s = np.cos(pa), np.sin(pa)
+    a = dx * c + dy * s
+    b = -dx * s + dy * c
+    return np.sqrt(a * a + (b / max(q, 0.05)) ** 2)
+
+
+def _growth_radii(img, sel, r):
+    """Radii enclosing 50% and 80% of the light in ``sel`` (radius map r)."""
+    v = np.clip(img[sel], 0, None)
+    if v.sum() <= 0:
+        return 1.0, 1.0
+    o = np.argsort(r[sel])
+    cs = np.cumsum(v[o]) / v.sum()
+    rs = r[sel][o]
+    r50 = rs[min(np.searchsorted(cs, 0.5), len(rs) - 1)]
+    r80 = rs[min(np.searchsorted(cs, 0.8), len(rs) - 1)]
+    return max(float(r50), 0.5), max(float(r80), 1.0)
+
+
+def find_components(vis, mask_c, sigma):
+    """Split the masked VIS image into components.
+
+    Returns (labels, comps, target_label): labels is an int map (0 = outside
+    the mask), comps a dict label -> properties.
+    """
+    sm = ndimage.gaussian_filter(vis, SMOOTH)
+    sm[~mask_c] = 0.0
+    seg = detect_sources(sm, DET_NSIGMA * sigma, npixels=DET_NPIX)
+    H, W = vis.shape
+    yy, xx = np.indices(vis.shape)
+    if seg is None:
+        labels = mask_c.astype(np.int32)
+    else:
+        try:
+            seg = deblend_sources(sm, seg, npixels=DET_NPIX, nlevels=DEBLEND_NLEVELS,
+                                  contrast=DEBLEND_CONTRAST, progress_bar=False)
+        except Exception:
+            pass                                    # keep the undeblended segmentation
+        markers = seg.data.astype(np.int32)
+        labels = watershed(-sm, markers=markers, mask=mask_c).astype(np.int32)
+    # Target: label at the centre, else the most common label in the central 5x5 box.
+    cy0, cx0 = H // 2, W // 2
+    t = labels[cy0, cx0]
+    if t == 0:
+        box = labels[max(cy0 - 2, 0):cy0 + 3, max(cx0 - 2, 0):cx0 + 3]
+        vals, cnt = np.unique(box[box > 0], return_counts=True)
+        if len(vals):
+            t = vals[np.argmax(cnt)]
+        else:
+            lab_ids = np.unique(labels[labels > 0])
+            if not len(lab_ids):
+                return labels, {}, 0
+            d = [np.hypot(*(np.array(ndimage.center_of_mass(labels == k)) - (cy0, cx0))) for k in lab_ids]
+            t = lab_ids[int(np.argmin(d))]
+
+    comps = {}
+    for k in np.unique(labels[labels > 0]):
+        sel = labels == k
+        F, cy, cx, q, pa = _moments(vis, sel, yy, xx)
+        if F <= 0:
+            continue
+        r = _ell_radius(yy, xx, cy, cx, q, pa)
+        r50, r80 = _growth_radii(vis, sel, r)
+        pk = np.unravel_index(np.argmax(np.where(sel, sm, -np.inf)), vis.shape)
+        comps[int(k)] = dict(F=F, cy=cy, cx=cx, q=q, pa=pa, r50=r50, r80=r80, npix=int(sel.sum()),
+                             py=int(pk[0]), px=int(pk[1]), peak=float(vis[pk]))
+    # Edge-noise fragments: merge into the neighbour with the longest shared border.
+    for k in sorted(comps, key=lambda k: comps[k]['npix']):
+        c = comps[k]
+        if k == t or (c['npix'] >= FRAG_MIN_NPIX and c['peak'] >= FRAG_MIN_SNR * sigma):
+            continue
+        sel = labels == k
+        ring = ndimage.binary_dilation(sel) & ~sel
+        nb = labels[ring]
+        nb = nb[(nb > 0) & (nb != k)]
+        if not len(nb):
+            continue
+        vals, cnt = np.unique(nb, return_counts=True)
+        labels[sel] = vals[np.argmax(cnt)]
+        del comps[k]
+    if int(t) not in comps:
+        return labels, comps, 0
+    t = int(t)
+
+    # Clumps: small components inside the target's r80 ellipse become part of the target.
+    T = comps[t]
+    for k in [k for k in comps if k != t]:
+        c = comps[k]
+        rr = _ell_radius(np.array(c['cy']), np.array(c['cx']), T['cy'], T['cx'], T['q'], T['pa'])
+        if rr <= T['r80'] and c['F'] < CLUMP_FLUX_FRAC * T['F']:
+            labels[labels == k] = t
+            del comps[k]
+    # Re-measure the components, which may have absorbed fragments or clumps.
+    for k in comps:
+        sel = labels == k
+        F, cy, cx, q, pa = _moments(vis, sel, yy, xx)
+        r = _ell_radius(yy, xx, cy, cx, q, pa)
+        r50, r80 = _growth_radii(vis, sel, r)
+        comps[k].update(F=F, cy=cy, cx=cx, q=q, pa=pa, r50=r50, r80=r80, npix=int(sel.sum()))
+    return labels, comps, t
+
+
+# --------------------------------------------------------------------------
+# Star test
+# --------------------------------------------------------------------------
+def star_test(imgs, labels, k, t, comp, sigma, psf, psf_fwhm, vis_i, red_i):
+    """Star measurements of companion k. ``psf`` (n_bands, 25, 25), ``psf_fwhm`` (n_bands,)."""
+    cy, cx = comp['py'], comp['px']
+    out = dict(size_ratio=np.nan, psf_likeness=np.nan, core_conc=np.nan, core_rel=np.nan, spike_power=np.nan,
+               ring_index=np.nan, n_flat=np.nan, colour=np.nan, model=None)
+    # Fit on the companion's own pixels and the target's pixels around it (the
+    # plane absorbs the target's light under the star). Pixels outside the
+    # mask are censored (below 1 sigma) and other companions are left out.
+    valid_map = stamp(((labels == k) | (labels == t)).astype(float), cy, cx, fill=0) > 0
+    res = {}
+    for b in (vis_i, red_i):
+        d = stamp(imgs[b], cy, cx)
+        valid = valid_map & np.isfinite(d)
+        d = np.where(np.isfinite(d), d, 0.0)
+        w = np.where(valid, 1.0 / (sigma ** 2 + (0.02 * np.abs(d)) ** 2), 0.0)
+        cp, dofp, pp, cfp = fit_point_extended(d, w, psf[b], extended=False)
+        ce, dofe, pe, cfe = fit_point_extended(d, w, psf[b], extended=True)
+        res[b] = (cp, dofp, pp, cfp, ce, dofe, pe, cfe)
+    cp, dofp, pp, cfp, ce, dofe, pe, cfe = res[vis_i]
+    if np.isfinite(cp) and np.isfinite(ce):
+        s = pe[2]
+        out['size_ratio'] = float(np.sqrt(1 + (2.3548 * s / psf_fwhm[vis_i]) ** 2))
+        out['psf_likeness'] = float(np.log10(max(cp / dofp, 1e-12) / max(ce / dofe, 1e-12)))
+        out['psf_likeness'] = max(out['psf_likeness'], 0.0)
+        out['model'] = (cfp[0], pp[0], pp[1])          # flux, dy, dx of the point-source fit
+    snr = comp['peak'] / sigma
+    if snr >= RING_MIN_SNR and np.isfinite(res[red_i][4]) and np.isfinite(ce):
+        w_vis = np.sqrt(psf_fwhm[vis_i] ** 2 + (2.3548 * pe[2]) ** 2)
+        w_red = np.sqrt(psf_fwhm[red_i] ** 2 + (2.3548 * res[red_i][6][2]) ** 2)
+        den = psf_fwhm[red_i] / psf_fwhm[vis_i] - 1
+        if abs(den) > 0.05:
+            out['ring_index'] = float((w_red / w_vis - 1) / den)
+    vis = imgs[vis_i]
+    own = labels == k
+    yy, xx = np.indices(vis.shape)
+    r = np.hypot(yy - cy, xx - cx)
+    core = vis[(r <= 1.5) & own].sum()
+    ap = vis[(r <= 5) & own].sum()
+    out['core_conc'] = float(core / ap) if ap > 0 else np.nan
+    # The same ratio for the PSF itself: a point source must match it.
+    rp = np.hypot(*(np.indices(psf[vis_i].shape) - PSF_HALF))
+    psf_cc = psf[vis_i][rp <= 1.5].sum() / max(psf[vis_i][rp <= 5].sum(), 1e-12)
+    out['core_rel'] = out['core_conc'] / psf_cc if np.isfinite(out['core_conc']) else np.nan
+    pk = vis[cy, cx]
+    # Flat-core size. On faint companions a 2 % "flat top" is just noise, so it
+    # is only counted when the peak is bright enough to saturate.
+    if snr < SAT_MIN_SNR:
+        out['n_flat'] = 0.0
+    else:
+        out['n_flat'] = float(np.count_nonzero(own & (r <= 6) & (vis >= 0.98 * pk))) if pk > 0 else np.nan
+    W = psf_fwhm[vis_i]
+    out['spike_power'] = spike_power(vis, labels > 0, cy, cx, 3 * W, 10 * W)
+    ap2 = (r <= 2 * W) & own
+    fv, fr = imgs[vis_i][ap2].clip(0).sum(), imgs[red_i][ap2].clip(0).sum()
+    out['colour'] = float(np.log10(fr / fv)) if fv > 0 and fr > 0 else np.nan
+    return out
+
+
+def is_star_like(st):
+    """Provisional per-companion star decision (used to pick the pair companion
+    and to subtract stars before the interaction measurements).
+
+    A flat (saturated) core, or point-like in VIS *and* a measured colour-ring
+    index close to that of a star *and* a core concentration matching the PSF.
+    Faint point-like companions whose ring index cannot be measured are not
+    called stars: they cannot be told apart from unresolved star-forming knots."""
+    if np.isfinite(st['n_flat']) and st['n_flat'] >= STAR_NFLAT_MIN:
+        return True
+    return (np.isfinite(st['size_ratio']) and st['size_ratio'] < STAR_SIZE_MAX
+            and np.isfinite(st['ring_index']) and st['ring_index'] > STAR_RING_MIN
+            and np.isfinite(st.get('core_rel', np.nan)) and st['core_rel'] >= STAR_CORE_MIN)
+
+
+# --------------------------------------------------------------------------
+# Asymmetry family
+# --------------------------------------------------------------------------
+class Rotator:
+    """180-degree rotation about a centre on the half-pixel grid: the partner
+    of pixel (y, x) is (2cy - y, 2cx - x)."""
+
+    def __init__(self, shape):
+        self.shape = shape
+        self.yy, self.xx = np.indices(shape)
+
+    def partner(self, c2y, c2x):
+        H, W = self.shape
+        ry, rx = c2y - self.yy, c2x - self.xx
+        inside = (ry >= 0) & (ry < H) & (rx >= 0) & (rx < W)
+        return np.clip(ry, 0, H - 1), np.clip(rx, 0, W - 1), inside
+
+
+def asymmetry(img, labels, own, sigma, rot, c2y0, c2x0, r_ell=None, r50=None):
+    """Rotational, outer and shape asymmetry of component ``own``.
+
+    A pixel is used only if it and its partner are both inside the image and
+    both belong to ``own`` or to the empty background (label 0), and at least
+    one belongs to ``own``: other components are excluded symmetrically.
+    The centre is searched on a half-pixel grid to minimise A. Returns a dict
+    including the residual R = I - I_rot (0 where unused) and the centre.
+    """
+    in_mask = labels > 0
+    ok_lab = (labels == own) | (labels == 0)
+    best = None
+    for c2y in range(c2y0 - CENTRE_SEARCH, c2y0 + CENTRE_SEARCH + 1):
+        for c2x in range(c2x0 - CENTRE_SEARCH, c2x0 + CENTRE_SEARCH + 1):
+            ry, rx, inside = rot.partner(c2y, c2x)
+            valid = inside & ok_lab & ok_lab[ry, rx] & ((labels == own) | (labels[ry, rx] == own))
+            if valid.sum() < 10:
+                continue
+            Ip, Iq = img[valid], img[ry, rx][valid]
+            den = np.abs(Ip).sum()
+            n_noise = np.count_nonzero(in_mask[valid] & in_mask[ry, rx][valid])
+            A = (np.abs(Ip - Iq).sum() - n_noise * 2 * sigma / np.sqrt(np.pi)) / den if den > 0 else np.nan
+            if best is None or (np.isfinite(A) and A < best[0]):
+                best = (A, c2y, c2x, valid, ry, rx)
+    if best is None:
+        return None
+    A, c2y, c2x, valid, ry, rx = best
+    own_m = labels == own
+    excl = 1.0 - np.count_nonzero(valid & own_m) / max(np.count_nonzero(own_m), 1)
+    out = dict(A=max(float(A), 0.0), cy=c2y / 2.0, cx=c2x / 2.0, excl=float(excl), valid=valid, ry=ry, rx=rx)
+    # Shape asymmetry on the binary map of the component.
+    B = own_m.astype(float)
+    out['A_shape'] = float(np.abs(B[valid] - B[ry, rx][valid]).sum() / (2 * max(B[valid].sum(), 1)))
+    if r_ell is not None:
+        outer = valid & (r_ell > r50)
+        Ip, Iq = img[outer], img[ry, rx][outer]
+        den = np.abs(Ip).sum()
+        n_noise = np.count_nonzero(in_mask[outer] & in_mask[ry, rx][outer])
+        out['A_outer'] = max(float((np.abs(Ip - Iq).sum() - n_noise * 2 * sigma / np.sqrt(np.pi)) / den), 0.0) \
+            if den > 0 else np.nan
+    R = np.zeros_like(img)
+    R[valid] = img[valid] - img[ry, rx][valid]
+    out['R'] = R
+    return out
+
+
+def tidal_structures(asym, r_ell, r_min, r50, sigma, F_target, A_target_px):
+    """Largest coherent positive structure in the non-symmetric residual
+    outside the r_min ellipse (r80: the disc body, where real spiral arms are
+    never perfectly symmetric, is left out; bars and two-armed spirals cancel
+    in I - I_rot anyway)."""
+    R = np.where(asym['valid'] & (r_ell > r_min), asym['R'], 0.0)
+    Rs = ndimage.gaussian_filter(R, TIDAL_SMOOTH, mode='constant')
+    # Noise of R is sqrt(2) sigma per pixel; a Gaussian of width s averages it
+    # down by 1 / (2 sqrt(pi) s).
+    thr = TIDAL_NSIGMA * np.sqrt(2) * sigma / (2 * np.sqrt(np.pi) * TIDAL_SMOOTH)
+    det = (Rs > thr) & asym['valid']
+    lab, n = ndimage.label(det)
+    zero = dict(area=0.0, flux=0.0, elong=0.0, length=0.0)
+    if n == 0:
+        return zero
+    areas = ndimage.sum(det, lab, np.arange(1, n + 1))
+    fluxes = ndimage.sum(np.clip(R, 0, None), lab, np.arange(1, n + 1))
+    keep = np.flatnonzero(areas >= max(TIDAL_MIN_AREA, TIDAL_MIN_FRAC * A_target_px))
+    if not len(keep):
+        return zero
+    j = keep[np.argmax(fluxes[keep])]
+    sel = lab == j + 1
+    yy, xx = np.nonzero(sel)
+    cov = np.cov(np.stack([yy, xx])) if len(yy) > 2 else np.eye(2)
+    ev = np.sort(np.linalg.eigvalsh(cov))
+    elong = 1 - np.sqrt(max(ev[0], 1e-6) / max(ev[1], 1e-6))
+    length = 4 * np.sqrt(max(ev[1], 0))          # ~ full extent along the major axis
+    return dict(area=float(areas[j] / max(A_target_px, 1)), flux=float(fluxes[j] / max(F_target, 1e-12)),
+                elong=float(elong), length=float(length / max(r50, 0.5)))
+
+
+def symmetric_fill(img, labels, own, asym):
+    """Copy of img where pixels of other components are replaced by their
+    180-degree partner (if that belongs to ``own``/background), so masking a
+    companion does not itself create a one-sided (m = 1) signal."""
+    J = img.copy()
+    other = (labels != own) & (labels != 0)
+    ry, rx = asym['ry'], asym['rx']
+    good_p = ((labels[ry, rx] == own) | (labels[ry, rx] == 0))
+    fill = other & good_p
+    J[fill] = img[ry, rx][fill]
+    J[other & ~good_p] = 0.0
+    return J
+
+
+def fourier_shift(J, cy, cx, r_ell, r50, r80):
+    """m = 1 and m = 2 amplitudes/phases in the r50-r80 annulus, and the shift
+    of the outer-light centre relative to the inner-light centre."""
+    yy, xx = np.indices(J.shape)
+    ann = (r_ell > r50) & (r_ell <= r80)
+    v = np.clip(J[ann], 0, None)
+    S = v.sum()
+    if S <= 0:
+        return 0.0, 0.0, 0.0, 0.0, np.zeros(2)
+    th = np.arctan2(yy[ann] - cy, xx[ann] - cx)
+    z1 = (v * np.exp(1j * th)).sum() / S
+    z2 = (v * np.exp(2j * th)).sum() / S
+    inner, outer = r_ell <= r50, r_ell > r50
+    vi, vo = np.clip(J[inner], 0, None), np.clip(J[outer], 0, None)
+    if vi.sum() > 0 and vo.sum() > 0:
+        ci = np.array([(vi * yy[inner]).sum(), (vi * xx[inner]).sum()]) / vi.sum()
+        co = np.array([(vo * yy[outer]).sum(), (vo * xx[outer]).sum()]) / vo.sum()
+        shift = (co - ci) / max(r50, 0.5)
+    else:
+        shift = np.zeros(2)
+    return abs(z1), np.angle(z1), abs(z2), np.angle(z2) / 2, shift
+
+
+def bridge_ratio(img, labels, T, C, t, k, sigma):
+    """Light along the line between two galaxies compared with the sum of
+    their mirrored profiles (each galaxy's light on its far side, reflected).
+    > 1 means extra light between them (a bridge or tidal stretching)."""
+    p0, p1 = np.array([T['cy'], T['cx']]), np.array([C['cy'], C['cx']])
+    d = np.hypot(*(p1 - p0))
+    if d < 2:
+        return np.nan
+    u = (p1 - p0) / d
+    nrm = np.array([-u[1], u[0]])
+    s_lo, s_hi = T['r50'], d - C['r50']
+    if s_hi - s_lo < 2:
+        s_lo, s_hi = 0.4 * d, 0.6 * d
+    s = np.arange(s_lo, s_hi + 1e-9, 0.5)
+    obs, mod = [], []
+    for off in (-1, 0, 1):
+        pts = p0[:, None] + u[:, None] * s + nrm[:, None] * off
+        mt = 2 * p0[:, None] - pts                 # target's mirror points (far side of T)
+        mc = 2 * p1[:, None] - pts                 # companion's mirror points (far side of C)
+        H, W = img.shape
+        inside = lambda q: (q[0] >= 0) & (q[0] <= H - 1) & (q[1] >= 0) & (q[1] <= W - 1)
+        ok = inside(pts) & inside(mt) & inside(mc)
+        lt = labels[np.clip(np.round(mt[0]).astype(int), 0, H - 1), np.clip(np.round(mt[1]).astype(int), 0, W - 1)]
+        lc = labels[np.clip(np.round(mc[0]).astype(int), 0, H - 1), np.clip(np.round(mc[1]).astype(int), 0, W - 1)]
+        ok &= ((lt == t) | (lt == 0)) & ((lc == k) | (lc == 0))
+        if not ok.any():
+            continue
+        o = ndimage.map_coordinates(img, pts[:, ok], order=1)
+        m = ndimage.map_coordinates(img, mt[:, ok], order=1) + ndimage.map_coordinates(img, mc[:, ok], order=1)
+        obs.append(o)
+        mod.append(m)
+    if not obs:
+        return np.nan
+    o, m = np.concatenate(obs), np.concatenate(mod)
+    return float(o.sum() / np.maximum(m, sigma).sum())
+
+
+# --------------------------------------------------------------------------
+# One galaxy
+# --------------------------------------------------------------------------
+def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
+    """Full measurement vector of one cutout.
+
+    Returns (features (N_FEATURES,) float, meta (N_META,) float); features are
+    NaN where not measurable (filled later with medians).
+    """
+    f = np.full(N_FEATURES, np.nan)
+    meta = np.full(N_META, np.nan)
+    imgs = np.where(np.isfinite(imgs), imgs, 0.0).astype(np.float64)
+    vis = imgs[vis_i]
+    mask = vis > 0
+    if mask.sum() < 30:
+        return None, None
+    sigma = noise_sigma(vis, mask)
+    mask_c = clean_mask(mask)
+    labels, comps, t = find_components(vis, mask_c, sigma)
+    if t == 0:
+        return None, None
+    T = comps[t]
+    others = sorted((k for k in comps if k != t), key=lambda k: -comps[k]['F'])
+
+    # ---- star test of the brightest companions ----
+    stars = {}
+    for k in others[:MAX_STAR_TESTS]:
+        stars[k] = star_test(imgs, labels, k, t, comps[k], sigma, psf, psf_fwhm, vis_i, red_i)
+    star_like = [k for k in stars if is_star_like(stars[k])]
+    gal_comps = [k for k in others if k not in star_like]
+
+    # Subtract the PSF model of star-like companions from a copy of VIS used for
+    # the interaction measurements (removes the star's wings from the target).
+    work = vis.copy()
+    for k in star_like:
+        mdl = stars[k]['model']
+        if mdl is None:
+            continue
+        flux, dy, dx = mdl
+        pm = _psf_model(psf[vis_i], dy, dx, 0.0) * flux
+        cy, cx = comps[k]['py'], comps[k]['px']
+        y0, x0 = cy - PSF_HALF, cx - PSF_HALF
+        H, W = work.shape
+        ys, xs = slice(max(y0, 0), min(y0 + 2 * PSF_HALF + 1, H)), slice(max(x0, 0), min(x0 + 2 * PSF_HALF + 1, W))
+        sub = pm[ys.start - y0:ys.stop - y0, xs.start - x0:xs.stop - x0]
+        region = (labels[ys, xs] != 0) & (labels[ys, xs] != k)
+        work[ys, xs] = np.where(region, work[ys, xs] - sub, work[ys, xs])
+
+    f[FI['n_components']] = 1 + len(others)
+    f[FI['n_star_like']] = len(star_like)
+    f[FI['n_galaxy_comp']] = len(gal_comps)
+
+    # ---- target alone ----
+    rot = Rotator(vis.shape)
+    yy, xx = rot.yy, rot.xx
+    r_ell_t = _ell_radius(yy, xx, T['cy'], T['cx'], T['q'], T['pa'])
+    at = asymmetry(work, labels, t, sigma, rot, int(round(2 * T['cy'])), int(round(2 * T['cx'])),
+                   r_ell=r_ell_t, r50=T['r50'])
+    asym_ok = at is not None and at['excl'] <= ASYM_MAX_EXCL
+    if at is not None:
+        f[FI['t_excl_frac']] = at['excl']
+    if asym_ok:
+        f[FI['t_A']], f[FI['t_A_outer']], f[FI['t_A_shape']] = at['A'], at['A_outer'], at['A_shape']
+        td = tidal_structures(at, r_ell_t, T['r80'], T['r50'], sigma, T['F'], T['npix'])
+        f[FI['t_tidal_area']], f[FI['t_tidal_flux']] = td['area'], td['flux']
+        f[FI['t_tidal_elong']], f[FI['t_tidal_length']] = td['elong'], td['length']
+    f[FI['f_asym_ok']] = float(asym_ok)
+    if at is not None:
+        Jt = symmetric_fill(work, labels, t, at)
+        a1, ph1, a2, ph2, sh = fourier_shift(Jt, T['cy'], T['cx'], r_ell_t, T['r50'], T['r80'])
+        f[FI['t_a1']], f[FI['t_shift']] = a1, float(np.hypot(*sh))
+
+    # ---- most star-like companion ----
+    f[FI['f_has_companion']] = float(len(others) > 0)
+    tested = [k for k in stars if np.isfinite(stars[k]['size_ratio']) and comps[k]['peak'] >= 5 * sigma]
+    if tested:
+        # The companion that passed the star test (brightest first); if none
+        # did, the most point-like one.
+        passed = [k for k in tested if k in star_like]
+        ks = (max(passed, key=lambda k: comps[k]['F']) if passed
+              else min(tested, key=lambda k: (stars[k]['size_ratio'], stars[k]['psf_likeness'])))
+        st, c = stars[ks], comps[ks]
+        for n in ('size_ratio', 'psf_likeness', 'core_conc', 'spike_power', 'ring_index', 'n_flat', 'colour'):
+            f[FI['s_' + n]] = st[n]
+        f[FI['s_sep']] = np.hypot(c['cy'] - T['cy'], c['cx'] - T['cx']) / T['r50']
+        f[FI['s_flux_ratio']] = c['F'] / T['F']
+        f[FI['f_ring_measured']] = float(np.isfinite(st['ring_index']))
+        meta[0:3] = c['cx'], c['cy'], max(2 * c['r50'], 3.0)
+    else:
+        f[FI['f_ring_measured']] = 0.0
+
+    # ---- pair with the strongest tidal index ----
+    f[FI['f_has_gal_comp']] = float(len(gal_comps) > 0)
+    if gal_comps:
+        def theta(k):
+            c = comps[k]
+            dd = max(np.hypot(c['cy'] - T['cy'], c['cx'] - T['cx']) / T['r50'], 1e-3)
+            return np.log10(c['F'] / T['F']) - 3 * np.log10(dd)
+        kp = max(gal_comps, key=theta)
+        C = comps[kp]
+        d = np.hypot(C['cy'] - T['cy'], C['cx'] - T['cx'])
+        f[FI['p_sep']] = d / T['r50']
+        f[FI['p_flux_ratio']] = C['F'] / T['F']
+        f[FI['p_theta']] = theta(kp)
+        f[FI['p_bridge']] = bridge_ratio(work, labels, T, C, t, kp, sigma)
+        phi_c = np.arctan2(C['cy'] - T['cy'], C['cx'] - T['cx'])
+        u = np.array([np.sin(phi_c), np.cos(phi_c)])  # (dy, dx) unit vector towards the companion
+        a1_al, a2_al, sh_par, A_list, As_list = [], [], [], [], []
+        if at is not None:
+            a1_al.append(a1 * np.cos(ph1 - phi_c))
+            a2_al.append(a2 * np.cos(2 * (ph2 - phi_c)))
+            sh_par.append(float(sh @ u))
+            if asym_ok:
+                A_list.append(at['A'])
+                As_list.append(at['A_shape'])
+        r_ell_c = _ell_radius(yy, xx, C['cy'], C['cx'], C['q'], C['pa'])
+        ac = asymmetry(work, labels, kp, sigma, rot, int(round(2 * C['cy'])), int(round(2 * C['cx'])))
+        if ac is not None:
+            Jc = symmetric_fill(work, labels, kp, ac)
+            b1, q1, b2, q2, shc = fourier_shift(Jc, C['cy'], C['cx'], r_ell_c, C['r50'], C['r80'])
+            phi_t = phi_c + np.pi                      # direction from the companion to the target
+            a1_al.append(b1 * np.cos(q1 - phi_t))
+            a2_al.append(b2 * np.cos(2 * (q2 - phi_t)))
+            sh_par.append(float(shc @ -u))
+            if ac['excl'] <= ASYM_MAX_EXCL:
+                A_list.append(ac['A'])
+                As_list.append(ac['A_shape'])
+        if a1_al:
+            f[FI['p_a1_align']] = max(a1_al)
+            f[FI['p_a2_align']] = max(a2_al)
+            f[FI['p_shift_par']] = max(sh_par)
+        if A_list:
+            f[FI['p_A_max']] = max(A_list)
+            f[FI['p_A_shape_max']] = max(As_list)
+        ft = imgs[:, labels == t].clip(0).sum(axis=1)
+        fc = imgs[:, labels == kp].clip(0).sum(axis=1)
+        if ft[vis_i] > 0 and ft[red_i] > 0 and fc[vis_i] > 0 and fc[red_i] > 0:
+            f[FI['p_dcolour']] = abs(np.log10(ft[red_i] / ft[vis_i]) - np.log10(fc[red_i] / fc[vis_i]))
+        meta[3:6] = C['cx'], C['cy'], max(2 * C['r50'], 3.0)
+    return f, meta
+
+
+# --------------------------------------------------------------------------
+# Empirical PSF
+# --------------------------------------------------------------------------
+PSF_MIN_SNR = 50.0
+
+
+def psf_candidates(imgs, vis_i):
+    """Bright, compact, unsaturated companions of one cutout, as background-
+    subtracted stamps (n_bands, 25, 25) with NaN where unusable, plus their
+    VIS FWHM and peak S/N."""
+    imgs = np.where(np.isfinite(imgs), imgs, 0.0).astype(np.float64)
+    vis = imgs[vis_i]
+    mask = vis > 0
+    if mask.sum() < 30:
+        return []
+    sigma = noise_sigma(vis, mask)
+    labels, comps, t = find_components(vis, clean_mask(mask), sigma)
+    out = []
+    H, W = vis.shape
+    for k, c in comps.items():
+        if k == t or c['peak'] < PSF_MIN_SNR * sigma:
+            continue
+        cy, cx = c['py'], c['px']
+        if cy < PSF_HALF or cx < PSF_HALF or cy >= H - PSF_HALF or cx >= W - PSF_HALF:
+            continue
+        own = (labels == k)
+        yy, xx = np.indices(vis.shape)
+        r = np.hypot(yy - cy, xx - cx)
+        if np.count_nonzero(own & (r <= 6) & (vis >= 0.98 * vis[cy, cx])) > 2:
+            continue                                  # saturated / flat core
+        # Usable: the star's own pixels and the target's pixels around it (the
+        # plane fit below removes the target's light); other companions are not.
+        usable = stamp(((labels == k) | (labels == t)).astype(float), cy, cx, fill=0) > 0
+        if not usable[PSF_HALF - 6:PSF_HALF + 7, PSF_HALF - 6:PSF_HALF + 7].all():
+            continue                                  # core must be complete
+        st = np.stack([stamp(imgs[b], cy, cx) for b in range(imgs.shape[0])])
+        st[:, ~usable] = np.nan
+        # Subtract a plane fitted to the outer ring (galaxy light under the star).
+        yy2, xx2 = np.indices(usable.shape) - PSF_HALF
+        ring = usable & (np.hypot(yy2, xx2) >= 8)
+        if ring.sum() >= 10:
+            A = np.stack([np.ones(ring.sum()), xx2[ring], yy2[ring]], 1)
+            for b in range(st.shape[0]):
+                c_, *_ = np.linalg.lstsq(A, st[b][ring], rcond=None)
+                st[b] -= c_[0] + c_[1] * xx2 + c_[2] * yy2
+        fw = gaussian_fwhm(st[vis_i])
+        out.append((st.astype(np.float32), float(fw), float(c['peak'] / sigma)))
+    return out
+
+
+def _centre_and_normalise(st, vis_i):
+    """Shift a candidate so its VIS light centre is at the stamp centre and
+    normalise it (per band) to unit flux within r <= 6 px."""
+    n = st.shape[1]
+    yy, xx = np.indices((n, n)) - n // 2
+    core = np.hypot(yy, xx) <= 3
+    v = np.clip(np.nan_to_num(st[vis_i]), 0, None)
+    S = v[core].sum()
+    if S <= 0:
+        return None
+    dy, dx = -(v[core] * yy[core]).sum() / S, -(v[core] * xx[core]).sum() / S
+    out = np.empty_like(st, dtype=np.float64)
+    ap = np.hypot(yy, xx) <= 6
+    for b in range(st.shape[0]):
+        ok = np.isfinite(st[b]).astype(float)
+        sh = ndimage.shift(np.nan_to_num(st[b]), (dy, dx), order=3, mode='constant')
+        okk = ndimage.shift(ok, (dy, dx), order=1, mode='constant') > 0.99
+        sh[~okk] = np.nan
+        F = np.nansum(sh[ap])
+        if not np.isfinite(F) or F <= 0:
+            return None
+        out[b] = sh / F
+    return out
+
+
+def build_empirical_psf(cands, vis_i, n_bands):
+    """Median-stack the candidates on the stellar locus (narrow peak of the
+    smallest VIS widths), then restack the half that the first PSF fits best.
+
+    Returns (psf (n_bands, 25, 25) normalised to sum 1, fwhm (n_bands,),
+    diagnostics dict)."""
+    fw = np.array([c[1] for c in cands]) if cands else np.zeros(0)
+    snr = np.array([c[2] for c in cands]) if cands else np.zeros(0)
+    good = np.isfinite(fw) & (fw > 0.8) & (fw < 4.0)
+    diag = dict(fwhm_all=fw, snr_all=snr, selected=np.zeros(len(fw), bool), mode=np.nan)
+    if good.sum() < 3:
+        raise RuntimeError(f"Only {int(good.sum())} PSF star candidates found; cannot build the PSF. "
+                           "Mark more clusters or use a larger sample.")
+    # Stars form a narrow peak at the smallest widths, separate from the much
+    # larger galaxy population. Count candidates within +/-8% of each trial
+    # width and take the first local maximum (from the narrow side) with at
+    # least 5 members.
+    grid = np.arange(1.0, 3.5, 0.02)
+    counts = np.array([np.count_nonzero(good & (np.abs(fw - w) <= 0.08 * w)) for w in grid], float)
+    counts = ndimage.gaussian_filter1d(counts, 2)
+    mode = np.nan
+    for i in range(1, len(grid) - 1):
+        if counts[i] >= 5 and counts[i] >= counts[i - 1] and counts[i] >= counts[i + 1]:
+            mode = grid[i]
+            break
+    if not np.isfinite(mode):
+        mode = float(np.min(fw[good]))
+    sel = good & (np.abs(fw - mode) <= 0.1 * mode)
+    if sel.sum() < 3:
+        sel = good & (fw <= 1.2 * mode)
+    idx = np.flatnonzero(sel)
+    stacks = [s for s in (_centre_and_normalise(cands[i][0].astype(np.float64), vis_i) for i in idx)]
+    keep = [i for i, s in zip(idx, stacks) if s is not None]
+    stacks = [s for s in stacks if s is not None]
+    if len(stacks) < 3:
+        raise RuntimeError("Too few usable PSF stars after centring.")
+    S = np.stack(stacks)
+    psf = np.nanmedian(S, axis=0)
+    # Second pass: keep the half of the candidates closest to the first PSF.
+    resid = np.array([np.nansum((s[vis_i] - psf[vis_i]) ** 2) / max(np.isfinite(s[vis_i]).sum(), 1) for s in S])
+    best = resid <= np.median(resid)
+    if best.sum() >= 3:
+        psf = np.nanmedian(S[best], axis=0)
+        keep = list(np.array(keep)[best])
+    psf = np.nan_to_num(psf)
+    psf = np.clip(psf, 0, None)
+    psf /= psf.sum(axis=(1, 2), keepdims=True)
+    fwhm = np.array([gaussian_fwhm(psf[b]) for b in range(n_bands)])
+    diag['selected'][keep] = True
+    diag['mode'] = mode
+    diag['n_used'] = len(keep)
+    return psf.astype(np.float64), fwhm, diag
