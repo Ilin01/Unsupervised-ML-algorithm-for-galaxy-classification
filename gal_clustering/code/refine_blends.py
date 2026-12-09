@@ -475,7 +475,7 @@ def make_montages(table, label, sil, meta, star_label_set, run_number, path_mode
     df['cx'] = np.where(is_star, meta[:, 0], meta[:, 3])
     df['cy'] = np.where(is_star, meta[:, 1], meta[:, 4])
     # Circles drawn well outside the source, so bright stars' rings do not hide them.
-    df['cr'] = np.maximum(np.where(is_star, meta[:, 2], meta[:, 5]) * 1.5, 6.0)
+    df['cr'] = np.fmax(np.where(is_star, meta[:, 2], meta[:, 5]) * 1.5, 6.0)
     tasks = []
     for G, part in df[df['label'] >= 0].groupby('label'):
         kind = 'star group' if G in star_label_set else 'level 2'

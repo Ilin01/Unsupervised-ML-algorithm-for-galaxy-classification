@@ -21,10 +21,13 @@ Per galaxy (``measure_galaxy``)
 1. Noise sigma = lowest VIS value inside the mask. Mask cleaned of single-pixel
    spurs (a pixel needs >= 3 of its 8 neighbours in the mask), holes filled,
    islands < 5 px removed.
-2. Components: VIS smoothed by a 1 px Gaussian, sources detected at 3 sigma
+2. Components: VIS smoothed by a 1.5 px Gaussian, sources detected at 3 sigma
    (>= 5 px) and split with ``photutils`` ``deblend_sources``; every masked
    pixel is then given to a component by a watershed. The component at the
-   cutout centre is the target. A component inside the target's r80 ellipse
+   cutout centre is the target. Touching components whose fainter peak rises
+   less than 50% above the saddle between them are merged (arms, knots, disc
+   pieces), unless it is a compact bump >= 10 sigma above the saddle (a star or
+   nucleus on a galaxy). A component inside the target's r80 ellipse
    holding < 5% of the target flux is a clump of the target, not a companion.
 3. Star test of each companion (up to 6 brightest), against the empirical PSF:
    size_ratio, psf_likeness, core_conc, spike_power, ring_index, n_flat, colour.
@@ -61,6 +64,12 @@ DEBLEND_CONTRAST = 0.03   # smaller = split more aggressively (0.005 cuts spiral
 FRAG_MIN_NPIX = 15        # smaller components (or peak < FRAG_MIN_SNR) are edge-noise fragments
 FRAG_MIN_SNR = 5.0
 CLUMP_FLUX_FRAC = 0.05    # companions inside the target's r80 below this flux fraction are clumps
+SADDLE_MIN_CONTRAST = 0.5 # neighbouring components whose fainter peak rises less than this fraction
+                          # above the saddle between them are one object (arm, knot, disc piece);
+                          # measured: pieces of one galaxy 0.04-0.49, real companions 0.55-0.99
+BUMP_MIN_SNR = 10.0       # ... unless the fainter one is a compact bump (a star or nucleus on top of
+BUMP_MAX_AREA = 30        # the galaxy): >= this many sigma above the saddle, with a half-maximum
+                          # area (above the saddle) of at most this many pixels
 MAX_STAR_TESTS = 6        # star test on the N brightest companions
 PSF_HALF = 12             # PSF / star-test stamps are (2*PSF_HALF+1)^2 = 25x25 px
 STAR_SIZE_MAX = 1.3       # provisional star: size_ratio below this ...
@@ -290,6 +299,67 @@ def _growth_radii(img, sel, r):
     return max(float(r50), 0.5), max(float(r80), 1.0)
 
 
+def _saddles(sm, labels):
+    """Saddle level of every pair of touching components: the highest value,
+    along their shared border, of the lower of the two adjacent pixels."""
+    out = {}
+    for s1, s2 in (((slice(None), slice(None, -1)), (slice(None), slice(1, None))),     # left-right
+                   ((slice(None, -1), slice(None)), (slice(1, None), slice(None)))):    # up-down
+        a, b, sa, sb = labels[s1], labels[s2], sm[s1], sm[s2]
+        m = (a > 0) & (b > 0) & (a != b)
+        if not m.any():
+            continue
+        lo, hi = np.minimum(a[m], b[m]), np.maximum(a[m], b[m])
+        v = np.minimum(sa[m], sb[m])
+        for x, y, w in zip(lo.tolist(), hi.tolist(), v.tolist()):
+            if w > out.get((x, y), -np.inf):
+                out[(x, y)] = w
+    return out
+
+
+def _merge_low_contrast(sm, labels, t, sigma):
+    """Merge touching components separated only by a shallow saddle.
+
+    For each touching pair the contrast is (fainter peak - saddle) / fainter
+    peak on the smoothed image. A separate galaxy or nucleus has a deep dip
+    between it and its neighbour; a spiral arm, star-forming knot or piece of
+    a disc barely rises above the light around it. The lowest-contrast pair
+    is merged (fainter into brighter, the target keeping its label) until all
+    pairs are above SADDLE_MIN_CONTRAST.
+
+    A compact, significant bump is never merged: a star or a nucleus seen on
+    top of a bright galaxy has a high saddle (the galaxy's light) and so a low
+    contrast, but unlike an arm piece it is PSF-sized."""
+    ids = [int(k) for k in np.unique(labels[labels > 0])]
+    peak = {k: float(sm[labels == k].max()) for k in ids}
+    keep_pairs = set()
+    while True:
+        best = None
+        for (a, b), s in _saddles(sm, labels).items():
+            f = min(peak[a], peak[b])
+            if f <= 0 or (a, b) in keep_pairs:
+                continue
+            c = (f - s) / f
+            if c >= SADDLE_MIN_CONTRAST:
+                continue
+            faint = a if peak[a] <= peak[b] else b
+            if faint != t and f - s >= BUMP_MIN_SNR * sigma:
+                own = labels == faint
+                if np.count_nonzero(own & (sm >= s + 0.5 * (f - s))) <= BUMP_MAX_AREA:
+                    keep_pairs.add((a, b))
+                    continue
+            if best is None or c < best[0]:
+                best = (c, a, b)
+        if best is None:
+            return labels
+        _, a, b = best
+        keep, drop = (a, b) if peak[a] >= peak[b] else (b, a)
+        if drop == t:
+            keep, drop = drop, keep
+        labels[labels == drop] = keep
+        peak[keep] = max(peak[keep], peak.pop(drop))
+
+
 def find_components(vis, mask_c, sigma):
     """Split the masked VIS image into components.
 
@@ -325,6 +395,7 @@ def find_components(vis, mask_c, sigma):
                 return labels, {}, 0
             d = [np.hypot(*(np.array(ndimage.center_of_mass(labels == k)) - (cy0, cx0))) for k in lab_ids]
             t = lab_ids[int(np.argmin(d))]
+    labels = _merge_low_contrast(sm, labels, int(t), sigma)
 
     comps = {}
     for k in np.unique(labels[labels > 0]):
@@ -705,7 +776,9 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
         f[FI['s_sep']] = np.hypot(c['cy'] - T['cy'], c['cx'] - T['cx']) / T['r50']
         f[FI['s_flux_ratio']] = c['F'] / T['F']
         f[FI['f_ring_measured']] = float(np.isfinite(st['ring_index']))
-        meta[0:3] = c['cx'], c['cy'], max(2 * c['r50'], 3.0)
+        # Circle radius for the montages: also the component's own size, since a
+        # saturated star has a tiny (or NaN) r50 but a large footprint.
+        meta[0:3] = c['cx'], c['cy'], float(np.nanmax([2 * c['r50'], np.sqrt(c['npix'] / np.pi), 3.0]))
     else:
         f[FI['f_ring_measured']] = 0.0
 
@@ -756,7 +829,7 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
         fc = imgs[:, labels == kp].clip(0).sum(axis=1)
         if ft[vis_i] > 0 and ft[red_i] > 0 and fc[vis_i] > 0 and fc[red_i] > 0:
             f[FI['p_dcolour']] = abs(np.log10(ft[red_i] / ft[vis_i]) - np.log10(fc[red_i] / fc[vis_i]))
-        meta[3:6] = C['cx'], C['cy'], max(2 * C['r50'], 3.0)
+        meta[3:6] = C['cx'], C['cy'], float(np.nanmax([2 * C['r50'], np.sqrt(C['npix'] / np.pi), 3.0]))
     return f, meta
 
 
