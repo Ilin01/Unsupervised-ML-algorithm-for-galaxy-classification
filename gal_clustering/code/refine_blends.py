@@ -1,7 +1,7 @@
 """
-``mode='refine'``: re-cluster the galaxies of chosen ("marked") morphological
-clusters to separate star blends, galaxy pairs without visible interaction and
-interacting systems.
+``mode='refine'``: sort the galaxies of chosen ("marked") morphological
+clusters into five classes: star blends, interacting pairs, disturbed single
+galaxies, galaxy blends without visible interaction, and single galaxies.
 
 It runs on a finished run in ``path_model_dir`` and never repeats Stages 1-8:
 
@@ -13,51 +13,47 @@ It runs on a finished run in ``path_model_dir`` and never repeats Stages 1-8:
 Steps
 -----
 1. Collect the marked galaxies (``orig_label`` in ``refine_clusters``).
-2. Build an empirical PSF per band from bright compact companions in up to
-   30,000 of them (``refine_measure.build_empirical_psf``).
+2. PSF per band: read from ``psf_path`` if given (FITS or .npz, see
+   ``load_psf``); else built from bright compact companions in up to 30,000
+   marked galaxies (``refine_measure.build_empirical_psf``); if fewer than
+   PSF_MIN_STARS usable stars are found (small cutouts, e.g. dwarfs), the
+   default Euclid DR1 PSF shipped in gal_clustering/data/ is used, with a
+   warning. The PSF used is saved as refined_psf_model_<run>.npz.
 3. Measure every marked cutout (``refine_measure.measure_galaxy``), in chunks
    of 2,000 galaxies saved to ``_refine_work_<run>/`` so an interrupted run
    resumes where it stopped.
-4. Classify, then sub-group each class with K-Means (robust scaling, PCA to
-   95% variance, silhouette sweep with Mini-Batch K-Means, final K-Means):
-     star_blend         - a companion passed the star test (decided galaxy by
-                          galaxy); sub-grouped on the star measurements
-                          (``k_level1`` range).
-     interacting        - no star companion, disturbance score above the
-                          threshold, and a galaxy companion; sub-grouped on
-                          pair geometry + disturbance (``k_level2``).
-     interacting_single - disturbed, no galaxy companion (one group).
-     galaxy_blend       - undisturbed with a galaxy companion; sub-grouped on
-                          pair geometry (``k_level2``).
-     single             - undisturbed, no galaxy companion (one group).
-   The disturbance score is the first principal component of the scaled
-   asymmetry, tidal and bridge measurements; its threshold is where a
-   two-component Gaussian mixture fitted to the score switches to the more
-   disturbed component, so the data sets it.
-   ``refined_label`` numbers the groups in that class order.
-   In train_and_predict mode the model is fitted on a random sample of
-   ``refine_train_size`` marked galaxies and then labels all of them.
+4. Classify by fixed rules (``classify``; nothing is fitted, so a galaxy gets
+   the same class in any sample):
+     star_blend         - a companion passed the star test;
+     interacting        - otherwise, disturbed and with a galaxy companion;
+     interacting_single - disturbed, no galaxy companion;
+     galaxy_blend       - not disturbed, with a galaxy companion;
+     single             - not disturbed, no galaxy companion.
+   Disturbed: the outline of the target's light is asymmetric (shape
+   asymmetry above that of its symmetric noise twins - the same galaxy made
+   symmetric, with new noise, cut at 1 sigma - by >= DISTURB_SHAPE and by
+   >= DISTURB_NSIGMA times the twins' spread) AND a coherent tidal structure
+   outside r80 holds >= DISTURB_TIDAL of the flux (beyond the twins'). Measured against the twin, noise and the ragged 1-sigma
+   mask edge do not count, so the rule holds for small, faint galaxies
+   (dwarfs, distant galaxies) as for large, bright ones.
 5. Write the single data product and the viewing aids, then delete the work
    folder.
 
 Outputs (in path_model_dir)
 ---------------------------
 * final_morph_clust<run>_refined.npz - one row per marked galaxy: object_id,
-  orig_label, refined_label, refined_class, refined_silhouette (NaN in the
-  two single-group classes), disturbance_score (NaN for star blends), features (float32,
-  n_galaxies x n_features), feature_names, every input-catalogue column, and
+  orig_label, refined_label (0-4 in the class order above, -1 = cutout too
+  small to measure), refined_class (the class name or 'unmeasured'),
+  disturbance_score (x_A_shape), features (float32, n_galaxies x
+  n_features), feature_names, every input-catalogue column, and
   refine_settings (JSON text; a rerun with identical settings is skipped).
-* silhouette_curve_refined_{stars,interacting,blends}_model_<run>.png
-* refined_disturbance_model_<run>.png - disturbance-score distribution,
-  the two mixture components and the threshold
-* refined_group_summary_model_<run>.png - median measurements per group
+* refined_psf_model_<run>.npz - the PSF used (psf, fwhm), reusable as psf_path
 * refined_psf_check_model_<run>.png - the empirical PSF and its star sample
-* montage_<run>_refined_<style>/group_<G>_<style>.png, styles rgb, mono,
-  unsharp_large, unsharp_small, lsb; the companion the label is based on is
-  circled (not in lsb).
-* train_and_predict only: fitted_model/refine_model.npz (PSF, scalings, PCA,
-  disturbance score and threshold, K-Means centres, group classes), reused while its settings are unchanged
-  so later runs label new marked galaxies with the same groups.
+* refined_disturbance_model_<run>.png - disturbance scores and the threshold
+* refined_class_summary_model_<run>.png - median measurements per class
+* montage_<run>_refined_<style>/<class>_<style>.png - 30 random galaxies of
+  each class, styles rgb, mono, unsharp_large, unsharp_small, lsb; the
+  companion the class is based on is circled (not in lsb).
 """
 import gc
 import glob
@@ -73,36 +69,37 @@ import matplotlib
 matplotlib.use("Agg")  # no display; must be set before pyplot is imported
 import matplotlib.pyplot as plt
 from matplotlib.patches import Circle
-from sklearn.cluster import KMeans, MiniBatchKMeans
-from sklearn.decomposition import PCA
-from sklearn.metrics import silhouette_score
-from sklearn.mixture import GaussianMixture
 from tqdm import tqdm
 
 import refine_measure as rm
 from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_columns
-from create_kmeans_model import compute_fast_per_sample_silhouette
 from image_montage import make_plot_lupton, make_plot_mono, make_plot_unsharp
 
-VERSION = 2
+VERSION = 3
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
-SIL_SAMPLE = 10000      # galaxies used to estimate each silhouette score in the sweep
-MIN_GROUP_FRAC = 0.01   # every sub-group must hold >= this fraction of its class (and >= MIN_GROUP_N)
-MIN_GROUP_N = 10        # galaxies; otherwise that k is skipped (K-Means splitting off a few
-                        # outliers raises the silhouette without making a useful group)
+PSF_SEED = 42
+PSF_MIN_STARS = 20      # fewer usable stars than this: use the default PSF instead
+# Default PSF shipped with the code: empirical Euclid DR1 MER PSF (VIS, Y, J, H;
+# 0.1 arcsec/px, 25x25), used when the sample holds too few PSF stars.
+DEFAULT_PSF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           'data', 'euclid_dr1_psf.fits')
 
-# ---- how each measurement enters the clustering ----
-LOG10 = {'s_size_ratio', 's_spike_power', 's_sep', 's_flux_ratio', 'p_sep', 'p_flux_ratio', 'p_bridge'}
-LOG1P = {'n_components', 'n_star_like', 'n_galaxy_comp', 's_psf_likeness', 's_n_flat', 't_tidal_length'}
-FLAGS = {n for n in rm.FEATURE_NAMES if n.startswith('f_')}
-# Star blends are sub-grouped on the star measurements of their star companion.
-STAR_NAMES = [n for n in rm.FEATURE_NAMES if n.startswith('s_')] + ['f_ring_measured']
-# Signs of interaction; their first principal component is the disturbance score.
-DISTURB = ['t_A_shape', 't_A_outer', 't_tidal_area', 't_tidal_flux', 'p_bridge', 'p_a1_align']
-# Pair geometry: how many neighbours, how far, how bright, which side, colour contrast.
-GEOMETRY_NAMES = ['n_components', 'n_galaxy_comp', 'p_sep', 'p_flux_ratio', 'p_theta', 'p_dcolour']
-INTERACT_NAMES = GEOMETRY_NAMES + DISTURB
+# ---- the classes, in refined_label order ----
+CLASSES = ('star_blend', 'interacting', 'interacting_single', 'galaxy_blend', 'single')
+# A galaxy is disturbed when (1) the outline of its light is asymmetric: its
+# shape asymmetry exceeds that of its symmetric noise twins by >= DISTURB_SHAPE
+# and by >= DISTURB_NSIGMA times the twins' spread (x_A_shape, x_A_shape_err),
+# and (2) a coherent tidal structure (tail, plume, bridge, shell) lies outside
+# its r80 ellipse, holding >= DISTURB_TIDAL of its flux beyond what the twins
+# show (x_tidal_flux). (2) keeps out galaxies that are irregular or clumpy all
+# over (common among dwarfs) but show no tidal feature. See
+# refine_measure.noise_twin. Calibrated by eye on Euclid galaxies of
+# 10^7-10^12 Msun at z < 0.5.
+DISTURB_SHAPE = 0.15
+DISTURB_NSIGMA = 3.0
+DISTURB_TIDAL = 0.02
+MONTAGE_N = 30          # random galaxies shown per class
 STYLES = ('rgb', 'mono', 'unsharp_large', 'unsharp_small', 'lsb')
 
 
@@ -231,6 +228,96 @@ def build_psf(table, rows, path_data_dir, vis_i, red_i, n_bands, threads, seed):
     return psf, fwhm, diag
 
 
+def _psf_stamp(a, name, path):
+    """One band of a user PSF as a centred, normalised (2*PSF_HALF+1)^2 stamp."""
+    a = np.nan_to_num(np.asarray(a, dtype=np.float64))
+    if a.ndim != 2 or a.shape[0] != a.shape[1] or a.shape[0] % 2 == 0:
+        raise ValueError(f"PSF {name!r} in {path} must be a square image with an odd number of pixels "
+                         f"(the PSF centred on the central pixel), not {a.shape}.")
+    n, h = a.shape[0], rm.PSF_HALF
+    out = np.zeros((2 * h + 1, 2 * h + 1))
+    c = n // 2
+    k = min(c, h)
+    out[h - k:h + k + 1, h - k:h + k + 1] = a[c - k:c + k + 1, c - k:c + k + 1]
+    if out.sum() <= 0:
+        raise ValueError(f"PSF {name!r} in {path} has no positive flux.")
+    return out / out.sum()
+
+
+def load_psf(path, band_names):
+    """Read a PSF file and return (psf (n_bands, 25, 25), fwhm (n_bands,)) in
+    the order of ``band_names``.
+
+    Accepted formats (same pixel scale as the cutouts, PSF centred on the
+    central pixel of an odd-sized square stamp; larger stamps are cut to
+    25x25, smaller ones padded; each band is normalised to sum 1):
+
+    * FITS with one image extension per band, named by EXTNAME (e.g. VIS, Y,
+      J, H; case does not matter);
+    * FITS with one 3D cube (n_bands, ny, nx), bands in ``band_names`` order or
+      named by header keywords BAND1, BAND2, ...;
+    * FITS with one 2D image, for a single band;
+    * .npz with ``psf`` (n_bands, ny, nx) and optionally ``bands`` (names), as
+      written by this step (refined_psf_model_<run>.npz).
+    """
+    want = [str(b).upper() for b in band_names]
+    stamps = {}
+    if path.lower().endswith('.npz'):
+        with np.load(path, allow_pickle=True) as d:
+            cube = np.asarray(d['psf'])
+            names = [str(b).upper() for b in d['bands']] if 'bands' in d.files else None
+        if names is None and len(cube) != len(want):
+            raise ValueError(f"{path} has {len(cube)} PSF bands and no band names; need {len(want)}.")
+        for i, a in enumerate(cube):
+            stamps[names[i] if names else want[i]] = a
+    else:
+        from astropy.io import fits
+        with fits.open(path) as hdul:
+            images = [h for h in hdul if h.data is not None and np.ndim(h.data) >= 2]
+            named = [h for h in images if h.header.get('EXTNAME', '').strip()]
+            if len(images) > 1 or (named and np.ndim(named[0].data) == 2):
+                for h in images:
+                    nm = h.header.get('EXTNAME', '').strip().upper()
+                    if nm:
+                        stamps[nm] = np.array(h.data)
+            elif images and np.ndim(images[0].data) == 3:
+                cube, hdr = np.array(images[0].data), images[0].header
+                names = [str(hdr.get(f'BAND{i + 1}', '')).strip().upper() for i in range(len(cube))]
+                if all(names):
+                    stamps = dict(zip(names, cube))
+                elif len(cube) == len(want):
+                    stamps = dict(zip(want, cube))
+                else:
+                    raise ValueError(f"{path}: the PSF cube has {len(cube)} bands without BANDn names; "
+                                     f"need {len(want)} ({', '.join(band_names)}).")
+            elif images and len(want) == 1:
+                stamps[want[0]] = np.array(images[0].data)
+            else:
+                raise ValueError(f"{path}: no PSF found (expected one image extension per band, named by "
+                                 "EXTNAME, or one 3D cube).")
+    missing = [b for b in want if b not in stamps]
+    if missing:
+        raise ValueError(f"{path} has no PSF for band(s) {missing} (it has {sorted(stamps)}).")
+    psf = np.stack([_psf_stamp(stamps[b], b, path) for b in want])
+    fwhm = np.array([rm.gaussian_fwhm(p) for p in psf])
+    return psf, fwhm
+
+
+def write_psf_fits(path, psf, fwhm, band_names, n_stars=None, origin=''):
+    """Write a PSF as FITS, one image extension per band (readable by load_psf)."""
+    from astropy.io import fits
+    hdus = [fits.PrimaryHDU()]
+    if origin:
+        hdus[0].header['ORIGIN'] = origin[:68]
+    for b, p, w in zip(band_names, psf, fwhm):
+        h = fits.ImageHDU(np.asarray(p, dtype=np.float32), name=str(b).upper())
+        h.header['FWHM_PX'] = (float(w), 'Gaussian FWHM [px]')
+        if n_stars is not None:
+            h.header['NSTARS'] = (int(n_stars), 'stars in the median stack')
+        hdus.append(h)
+    fits.HDUList(hdus).writeto(path, overwrite=True)
+
+
 def measure_all(table, work_dir, path_data_dir, vis_i, red_i, psf, fwhm, threads):
     """Measure every galaxy of ``table`` in resumable chunks."""
     n = len(table)
@@ -264,250 +351,36 @@ def measure_all(table, work_dir, path_data_dir, vis_i, red_i, psf, fwhm, threads
 
 
 # --------------------------------------------------------------------------
-# 4. Two-level clustering
+# 4. Classes
 # --------------------------------------------------------------------------
-def _transform(F, names):
-    """Logs for long-tailed positive measurements; flags unchanged."""
-    X = np.empty((F.shape[0], len(names)), np.float64)
-    for j, n in enumerate(names):
-        v = F[:, rm.FI[n]].astype(np.float64)
-        if n in LOG10:
-            v = np.log10(np.clip(v, 1e-3, None))
-        elif n in LOG1P:
-            v = np.log1p(np.clip(v, 0, None))
-        X[:, j] = v
-    return X
-
-
-def fit_scaler(X, names):
-    centre = np.nanmedian(X, axis=0)
-    q75, q25 = np.nanpercentile(X, [75, 25], axis=0)
-    scale = q75 - q25
-    std = np.nanstd(X, axis=0)
-    scale = np.where(scale > 1e-6, scale, np.where(std > 1e-6, std, 1.0))
-    for j, n in enumerate(names):
-        if n in FLAGS:
-            centre[j], scale[j] = 0.0, 1.0
-    return np.nan_to_num(centre), scale
-
-
-def apply_scaler(X, centre, scale):
-    Z = (X - centre) / scale
-    Z = np.where(np.isfinite(Z), Z, 0.0)          # missing -> the median
-    return np.clip(Z, -5, 5)
-
-
-def sweep_and_fit(Z, k_range, run_number, level, plot_path):
-    """Silhouette sweep over k with Mini-Batch K-Means, then a final K-Means.
-    A k whose smallest group is below the minimum group size is skipped."""
-    n = len(Z)
-    k_lo, k_hi = int(k_range[0]), min(int(k_range[1]), n - 1)
-    if n < 3 or k_hi < 2:
-        return np.mean(Z, axis=0, keepdims=True), np.zeros(n, np.int32)
-    k_lo = min(max(k_lo, 2), k_hi)
-    ks, scores = [], []
-    min_size = max(MIN_GROUP_N, int(np.ceil(MIN_GROUP_FRAC * n)))
-    for k in range(k_lo, k_hi + 1):
-        lab = MiniBatchKMeans(n_clusters=k, random_state=42, n_init='auto', batch_size=8192).fit_predict(Z)
-        if len(np.unique(lab)) < 2:
-            continue
-        smallest = int(np.bincount(lab, minlength=k).min())
-        if smallest < min_size:
-            print(f"model {run_number}: refine {level}: k={k} skipped (smallest group {smallest} < {min_size})")
-            continue
-        sc = silhouette_score(Z, lab, sample_size=min(SIL_SAMPLE, n), random_state=42)
-        ks.append(k)
-        scores.append(sc)
-        print(f"model {run_number}: refine {level}: k={k} silhouette={sc:.4f}")
-    best = ks[int(np.argmax(scores))] if ks else k_lo
-    if not ks:
-        print(f"model {run_number}: refine {level}: no k gives groups of >= {min_size}; using k={k_lo}")
-        ks, scores = [k_lo], [np.nan]
-    plt.figure(figsize=(10, 6))
-    plt.plot(ks, scores, marker='o', color='b', label='Silhouette Score')
-    plt.axvline(best, color='r', linestyle='--', label=f'Optimal k={best}')
-    plt.title(f'Refinement, {level}: silhouette score')
-    plt.xlabel('Number of groups (k)')
-    plt.ylabel('Silhouette Score (Higher is Better)')
-    plt.legend()
-    plt.grid(True)
-    plt.savefig(plot_path)
-    plt.close()
-    km = KMeans(n_clusters=best, random_state=42, n_init='auto').fit(Z)
-    return km.cluster_centers_, km.labels_.astype(np.int32)
-
-
-def _nearest(Z, centres):
-    d = ((Z[:, None, :] - centres[None, :, :]) ** 2).sum(-1) if len(Z) * len(centres) < 5e7 else None
-    if d is not None:
-        return np.argmin(d, axis=1).astype(np.int32)
-    out = np.empty(len(Z), np.int32)
-    for s in range(0, len(Z), 100_000):
-        out[s:s + 100_000] = np.argmin(((Z[s:s + 100_000, None, :] - centres[None]) ** 2).sum(-1), axis=1)
-    return out
-
-
-def _fit_block(F, rows, names, k_range, tag, run_number, path_model_dir):
-    """Scale, PCA and K-Means one class (``rows``) on ``names``; returns the
-    block's parameters (prefix-free) for ``_apply_block``."""
-    blk = {'names': np.array(names)}
-    if len(rows) < 3:
-        X = _transform(F[rows], names) if len(rows) else np.zeros((0, len(names)))
-        blk.update(centre=np.zeros(len(names)), scale=np.ones(len(names)), pca_mean=np.zeros(len(names)),
-                   pca_comp=np.eye(len(names)),
-                   centres=np.zeros((1 if len(rows) else 0, len(names))))
-        return blk
-    X = _transform(F[rows], names)
-    centre, scale = fit_scaler(X, names)
-    Z = apply_scaler(X, centre, scale)
-    pca = PCA(n_components=0.95, svd_solver='full').fit(Z) if len(rows) > len(names) else None
-    P = pca.transform(Z) if pca is not None else Z
-    plot = os.path.join(path_model_dir, f'silhouette_curve_refined_{tag}_model_{run_number}.png')
-    centres, _ = sweep_and_fit(P, k_range, run_number, tag, plot)
-    blk.update(centre=centre, scale=scale,
-               pca_mean=pca.mean_ if pca is not None else np.zeros(len(names)),
-               pca_comp=pca.components_ if pca is not None else np.eye(len(names)), centres=centres)
-    return blk
-
-
-def _apply_block(F, rows, blk):
-    """Nearest-centre group and per-galaxy silhouette of ``rows`` in a block."""
-    names = list(blk['names'])
-    if not len(rows) or not len(blk['centres']):
-        return np.zeros(len(rows), np.int32), np.full(len(rows), np.nan, np.float32)
-    Z = apply_scaler(_transform(F[rows], names), blk['centre'], blk['scale'])
-    P = (Z - blk['pca_mean']) @ blk['pca_comp'].T
-    g = _nearest(P, blk['centres'])
-    if len(blk['centres']) < 2:
-        return g, np.full(len(rows), np.nan, np.float32)
-    s = compute_fast_per_sample_silhouette(P.astype(np.float32), g, centroids=blk['centres'].astype(np.float32))
-    return g, np.asarray(s, np.float32)
-
-
-def _disturbance(F, rows, d):
-    """Disturbance score: projection of the scaled disturbance measurements on
-    their first principal component (oriented so that larger = more disturbed)."""
-    Z = apply_scaler(_transform(F[rows], DISTURB), d['centre'], d['scale'])
-    return (Z - d['mean']) @ d['vec']
-
-
-def _fit_disturbance(F, rows, run_number, path_model_dir):
-    """Fit the disturbance score and its threshold (two-component Gaussian
-    mixture on the score: the threshold is where the more-disturbed component
-    becomes the more probable one), and plot the score distribution."""
-    X = _transform(F[rows], DISTURB)
-    centre, scale = fit_scaler(X, DISTURB)
-    Z = apply_scaler(X, centre, scale)
-    pca = PCA(n_components=1).fit(Z)
-    vec = pca.components_[0]
-    if vec.sum() < 0:
-        vec = -vec
-    d = {'names': np.array(DISTURB), 'centre': centre, 'scale': scale, 'mean': pca.mean_, 'vec': vec}
-    score = (Z - pca.mean_) @ vec
-    gm = GaussianMixture(n_components=2, random_state=42).fit(score[:, None])
-    hi, lo = int(np.argmax(gm.means_[:, 0])), int(np.argmin(gm.means_[:, 0]))
-    grid = np.linspace(*np.percentile(score, [0.5, 99.5]), 4000)
-    post = gm.predict_proba(grid[:, None])[:, hi]
-    cand = grid[(post >= 0.5) & (grid > gm.means_[lo, 0])]
-    d['thr'] = np.array(float(cand[0]) if len(cand) else float(np.percentile(score, 90)))
-    frac = float((score >= d['thr']).mean())
-    print(f"model {run_number}: disturbance score loadings "
-          + ", ".join(f"{n}={v:+.2f}" for n, v in zip(DISTURB, vec))
-          + f"; threshold {float(d['thr']):.2f}; disturbed fraction {frac:.3f}")
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.hist(score, bins=200, density=True, color='grey', alpha=0.7, label='galaxies without a star companion')
-    xs = np.linspace(grid[0], grid[-1], 500)
-    for c in (lo, hi):
-        w, m, v = gm.weights_[c], gm.means_[c, 0], gm.covariances_[c].ravel()[0]
-        ax.plot(xs, w * np.exp(-0.5 * (xs - m) ** 2 / v) / np.sqrt(2 * np.pi * v),
-                label='disturbed component' if c == hi else 'undisturbed component')
-    ax.axvline(float(d['thr']), color='r', ls='--', label=f"threshold ({100 * frac:.1f}% disturbed)")
-    ax.set_xlabel('disturbance score')
-    ax.set_ylabel('density')
-    ax.legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(os.path.join(path_model_dir, f'refined_disturbance_model_{run_number}.png'), dpi=100)
-    plt.close(fig)
-    return d
-
-
-def _route(F, rows):
-    """Masks of the class decisions that need no fitting."""
-    star = F[rows, rm.FI['n_star_like']] >= 1
-    gal = F[rows, rm.FI['f_has_gal_comp']] == 1
-    return star, gal
-
-
-def fit_model(F, fit_rows, k1, k2, run_number, path_model_dir):
-    """Fit the refinement on ``fit_rows``. Returns a dict of arrays (the model).
-
-    Galaxies with a companion that passed the star test are star blends and
-    are sub-grouped on the star measurements (``k1``). The others get a
-    disturbance score; above the data-driven threshold they are interacting,
-    below it blends. Galaxies with a galaxy companion are sub-grouped within
-    each class (``k2``): interacting on geometry + disturbance, blends on
-    geometry. Disturbed and undisturbed galaxies without a galaxy companion
-    form one group each."""
-    star, gal = _route(F, fit_rows)
-    model = {}
-    blocks = {'st': _fit_block(F, fit_rows[star], STAR_NAMES, k1, 'stars', run_number, path_model_dir)}
-    rest = fit_rows[~star]
-    if len(rest) < 10:
-        raise RuntimeError("Too few galaxies without a star companion to fit the disturbance score.")
-    d = _fit_disturbance(F, rest, run_number, path_model_dir)
-    dist = _disturbance(F, rest, d) >= d['thr']
-    g_rest = gal[~star]
-    blocks['in'] = _fit_block(F, rest[dist & g_rest], INTERACT_NAMES, k2, 'interacting', run_number, path_model_dir)
-    blocks['bl'] = _fit_block(F, rest[~dist & g_rest], GEOMETRY_NAMES, k2, 'blends', run_number, path_model_dir)
-    for p, blk in blocks.items():
-        for k, v in blk.items():
-            model[f'{p}_{k}'] = v
-    for k, v in d.items():
-        model[f'd_{k}'] = v
-    n = {p: max(len(model[f'{p}_centres']), 1) for p in blocks}
-    model['group_class'] = np.array(['star_blend'] * n['st'] + ['interacting'] * n['in'] + ['interacting_single']
-                                    + ['galaxy_blend'] * n['bl'] + ['single'])
-    print(f"model {run_number}: fit sample: {int(star.sum())} star blends, "
-          f"{int((dist & g_rest).sum())} interacting pairs, {int((dist & ~g_rest).sum())} disturbed singles, "
-          f"{int((~dist & g_rest).sum())} undisturbed blends, {int((~dist & ~g_rest).sum())} undisturbed singles")
-    return model
-
-
-def predict(F, rows, model):
-    """refined_label, refined_silhouette, refined_class and disturbance score of ``rows``."""
-    label = np.full(len(F), -1, np.int32)
-    sil = np.full(len(F), np.nan, np.float32)
-    score = np.full(len(F), np.nan, np.float32)
-    gc_ = model['group_class']
-    first = {c: int(np.flatnonzero(gc_ == c)[0]) for c in np.unique(gc_)}
-    blk = lambda p: {k[len(p) + 1:]: v for k, v in model.items() if k.startswith(p + '_')}
-    d = blk('d')
-    star, gal = _route(F, rows)
-
-    r = rows[star]
-    g, s = _apply_block(F, r, blk('st'))
-    label[r], sil[r] = first['star_blend'] + g, s
-
-    rest = rows[~star]
-    sc = _disturbance(F, rest, d) if len(rest) else np.zeros(0)
-    score[rest] = sc
-    dist, g_rest = sc >= d['thr'], gal[~star]
-    for mask, p, cls in ((dist & g_rest, 'in', 'interacting'), (~dist & g_rest, 'bl', 'galaxy_blend')):
-        r = rest[mask]
-        g, s = _apply_block(F, r, blk(p))
-        label[r], sil[r] = first[cls] + g, s
-    label[rest[dist & ~g_rest]] = first['interacting_single']
-    label[rest[~dist & ~g_rest]] = first['single']
-    cls = np.full(len(F), '', dtype='<U18')
-    cls[label >= 0] = gc_[label[label >= 0]]
-    return label, sil, cls, score
-
+def classify(F, measured):
+    """refined_label (index into CLASSES, -1 = not measured), refined_class
+    and disturbance score of every galaxy, by fixed rules (no fitting, so a
+    galaxy gets the same class whatever sample it is in)."""
+    n = len(F)
+    score = F[:, rm.FI['x_A_shape']].astype(np.float64)
+    star = F[:, rm.FI['n_star_like']] >= 1
+    gal = F[:, rm.FI['f_has_gal_comp']] == 1
+    err = F[:, rm.FI['x_A_shape_err']].astype(np.float64)
+    tidal = np.nan_to_num(F[:, rm.FI['x_tidal_flux']].astype(np.float64), nan=-np.inf)
+    dist = (np.nan_to_num(score, nan=-np.inf) >= DISTURB_SHAPE) & \
+           (np.nan_to_num(score, nan=-np.inf) >= DISTURB_NSIGMA * np.nan_to_num(err, nan=np.inf)) & \
+           (tidal >= DISTURB_TIDAL)
+    label = np.full(n, -1, np.int32)
+    label[measured & ~star & dist & gal] = CLASSES.index('interacting')
+    label[measured & ~star & dist & ~gal] = CLASSES.index('interacting_single')
+    label[measured & ~star & ~dist & gal] = CLASSES.index('galaxy_blend')
+    label[measured & ~star & ~dist & ~gal] = CLASSES.index('single')
+    label[measured & star] = CLASSES.index('star_blend')
+    cls = np.array([CLASSES[l] if l >= 0 else 'unmeasured' for l in label], dtype='<U18')
+    score[~measured] = np.nan
+    return label, cls, score
 
 
 # --------------------------------------------------------------------------
 # 5. Viewing aids
 # --------------------------------------------------------------------------
-def make_plot_lsb(images_data, objectID, silhouette_score, ax, vis_idx):
+def make_plot_lsb(images_data, objectID, score, ax, vis_idx):
     """Faint-light view: log stretch of VIS from the 1-sigma level, inverted
     (dark on white), with the bright core saturated so tails and bridges show."""
     v = np.nan_to_num(np.asarray(images_data[vis_idx], dtype=np.float64))
@@ -517,20 +390,13 @@ def make_plot_lsb(images_data, objectID, silhouette_score, ax, vis_idx):
     vmax = np.percentile(img[v > 0], 95) if pos.size else 1.0
     ax.imshow(img, cmap='gray_r', origin='lower', vmin=0, vmax=max(vmax, 1e-3))
     ax.set_axis_off()
-    ax.set_title(f"{objectID}\nSil: {silhouette_score:.3f}", fontsize=10)
 
 
-def _montage_group(task):
-    (G, title, df, out_dirs, path_data_dir, rgb_i, mono_i, vis_i) = task
+def _montage_class(task):
+    (name, title, df, out_dirs, path_data_dir, rgb_i, mono_i, vis_i) = task
     n = len(df)
-    if n >= 30:
-        s = df.sort_values('sortkey', ascending=False)
-        df = pd.concat([s.head(10), s.iloc[10:-10].sample(n=10, random_state=42), s.tail(10)])
-        rows, cols = 5, 6
-    else:
-        df = df.sort_values('sortkey', ascending=False)
-        cols = max(int(np.ceil(np.sqrt(n))), 1)
-        rows = int(np.ceil(n / cols))
+    cols = 6 if n > 16 else max(int(np.ceil(np.sqrt(n))), 1)
+    rows = int(np.ceil(n / cols))
     figs = {st: plt.subplots(rows, cols, figsize=(cols * 4, rows * 4)) for st in STYLES}
     axes = {st: np.atleast_1d(figs[st][1]) for st in STYLES}
     for i, r in enumerate(df.itertuples()):
@@ -540,14 +406,14 @@ def _montage_group(task):
                 axes[st].flat[i].set_axis_off()
             continue
         im = np.load(p, allow_pickle=True)
-        sil = round(float(r.sil), 3)
-        make_plot_lupton(im, r.object_id, sil, axes['rgb'].flat[i], rgb_i)
-        make_plot_mono(im, r.object_id, sil, axes['mono'].flat[i], mono_i)
-        make_plot_unsharp(im, r.object_id, sil, axes['unsharp_large'].flat[i], kernel_fraction=0.3, rgb_indices=rgb_i)
-        make_plot_unsharp(im, r.object_id, sil, axes['unsharp_small'].flat[i], kernel_fraction=0.1, rgb_indices=rgb_i)
-        make_plot_lsb(im, r.object_id, sil, axes['lsb'].flat[i], vis_i)
-        if np.isfinite(r.cx):
-            for st in STYLES[:4]:
+        make_plot_lupton(im, r.object_id, 0.0, axes['rgb'].flat[i], rgb_i)
+        make_plot_mono(im, r.object_id, 0.0, axes['mono'].flat[i], mono_i)
+        make_plot_unsharp(im, r.object_id, 0.0, axes['unsharp_large'].flat[i], kernel_fraction=0.3, rgb_indices=rgb_i)
+        make_plot_unsharp(im, r.object_id, 0.0, axes['unsharp_small'].flat[i], kernel_fraction=0.1, rgb_indices=rgb_i)
+        make_plot_lsb(im, r.object_id, 0.0, axes['lsb'].flat[i], vis_i)
+        for st in STYLES:
+            axes[st].flat[i].set_title(f"{r.object_id}\nshape asym. excess: {r.score:.2f}", fontsize=10)
+            if st != 'lsb' and np.isfinite(r.cx):
                 axes[st].flat[i].add_patch(Circle((r.cx, r.cy), r.cr, fill=False, color='yellow', lw=1.8))
     for st in STYLES:
         for i in range(len(df), axes[st].size):
@@ -555,64 +421,90 @@ def _montage_group(task):
         fig = figs[st][0]
         fig.suptitle(f"{title} ({st})", fontsize=20)
         fig.tight_layout()
-        fig.savefig(os.path.join(out_dirs[st], f"group_{G}_{st}.png"))
+        fig.savefig(os.path.join(out_dirs[st], f"{name}_{st}.png"))
         fig.clf()
         plt.close(fig)
 
 
-def make_montages(table, label, sil, score, meta, group_class, run_number, path_model_dir, path_data_dir,
-                  rgb_i, mono_i, vis_i, workers):
+def make_montages(table, label, score, meta, run_number, path_model_dir, path_data_dir,
+                  rgb_i, mono_i, vis_i, workers, seed=42):
+    """One montage per class and style: MONTAGE_N galaxies drawn at random
+    (seeded), ordered by the disturbance score."""
     out_dirs = {st: os.path.join(path_model_dir, f'montage_{run_number}_refined_{st}') for st in STYLES}
     for d in out_dirs.values():
         os.makedirs(d, exist_ok=True)
     df = pd.DataFrame({'object_id': table['object_id'].to_numpy(), 'tile_index': table['tile_index'].to_numpy(),
-                       'label': label, 'sil': sil,
-                       # Groups without sub-clustering are ordered by disturbance score instead.
-                       'sortkey': np.where(np.isfinite(sil), sil, score)})
-    is_star = (label >= 0) & (group_class[np.clip(label, 0, None)] == 'star_blend')
+                       'label': label, 'score': score})
+    is_star = label == CLASSES.index('star_blend')
     df['cx'] = np.where(is_star, meta[:, 0], meta[:, 3])
     df['cy'] = np.where(is_star, meta[:, 1], meta[:, 4])
     # Circles drawn well outside the source, so bright stars' rings do not hide them.
     df['cr'] = np.fmax(np.where(is_star, meta[:, 2], meta[:, 5]) * 1.5, 6.0)
     tasks = []
-    for G, part in df[df['label'] >= 0].groupby('label'):
-        kind = group_class[int(G)]
-        tasks.append((int(G), f"Refined group: {G} [{kind}] | Total Objects: {len(part)}", part,
+    for G, name in enumerate(CLASSES):
+        part = df[df['label'] == G]
+        if part.empty:
+            continue
+        sub = part.sample(n=min(MONTAGE_N, len(part)), random_state=seed).sort_values('score', ascending=False)
+        tasks.append((name, f"{name} | {len(part)} galaxies ({len(sub)} random ones shown)", sub,
                       out_dirs, path_data_dir, rgb_i, mono_i, vis_i))
     if not tasks:
         return
     with Pool(max(1, min(workers, len(tasks)))) as pool:
-        for _ in tqdm(pool.imap_unordered(_montage_group, tasks), total=len(tasks), desc="Refined montages"):
+        for _ in tqdm(pool.imap_unordered(_montage_class, tasks), total=len(tasks), desc="Refined montages"):
             pass
 
 
-SUMMARY_FEATURES = ('n_components', 's_size_ratio', 's_ring_index', 's_spike_power', 's_n_flat',
-                    't_A', 't_A_shape', 't_tidal_area', 'p_bridge', 'p_a1_align', 'p_sep', 'p_flux_ratio',
-                    'f_trail')
+SUMMARY_FEATURES = ('n_components', 'n_star_like', 'n_galaxy_comp', 's_size_ratio', 's_ring_index',
+                    's_spike_power', 's_n_flat', 'x_A', 'x_A_outer', 'x_A_shape', 'x_tidal_area',
+                    'p_sep', 'p_flux_ratio', 'p_bridge', 'f_trail')
 
 
-def plot_group_summary(F, label, group_class, path):
-    groups = np.unique(label[label >= 0])
-    if not len(groups):
+def plot_class_summary(F, label, path):
+    present = [g for g in range(len(CLASSES)) if (label == g).any()]
+    if not present:
         return
     cols = [rm.FI[n] for n in SUMMARY_FEATURES]
-    med_all = np.nanmedian(F[label >= 0][:, cols], axis=0)
-    q = np.nanpercentile(F[label >= 0][:, cols], [25, 75], axis=0)
+    sel = label >= 0
+    med_all = np.nanmedian(F[sel][:, cols], axis=0)
+    q = np.nanpercentile(F[sel][:, cols], [25, 75], axis=0)
     iqr = np.where((q[1] - q[0]) > 1e-9, q[1] - q[0], 1.0)
-    M = np.array([np.nanmedian(F[label == g][:, cols], axis=0) for g in groups])
+    M = np.array([np.nanmedian(F[label == g][:, cols], axis=0) for g in present])
     Z = np.clip((M - med_all) / iqr, -3, 3)
-    fig, ax = plt.subplots(figsize=(1.1 * len(cols) + 3, 0.45 * len(groups) + 2))
+    fig, ax = plt.subplots(figsize=(1.1 * len(cols) + 3, 0.5 * len(present) + 2))
     ax.imshow(np.nan_to_num(Z), cmap='RdBu_r', vmin=-3, vmax=3, aspect='auto')
-    for i in range(len(groups)):
+    for i in range(len(present)):
         for j in range(len(cols)):
             if np.isfinite(M[i, j]):
                 ax.text(j, i, f"{M[i, j]:.2g}", ha='center', va='center', fontsize=7)
     ax.set_xticks(range(len(cols)))
     ax.set_xticklabels(SUMMARY_FEATURES, rotation=45, ha='right', fontsize=8)
-    ax.set_yticks(range(len(groups)))
-    ax.set_yticklabels([f"{g} ({group_class[g]}, n={int((label == g).sum())})"
-                        for g in groups], fontsize=8)
-    ax.set_title('Median measurement per refined group (colour: distance from the overall median in IQR units)')
+    ax.set_yticks(range(len(present)))
+    ax.set_yticklabels([f"{CLASSES[g]} (n={int((label == g).sum())})" for g in present], fontsize=9)
+    ax.set_title('Median measurement per class (colour: distance from the overall median in IQR units)')
+    fig.tight_layout()
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
+
+
+def plot_disturbance(score, label, path):
+    """Distribution of the disturbance score of the non-star classes, with the
+    fixed threshold."""
+    sel = (label >= 0) & (label != CLASSES.index('star_blend')) & np.isfinite(score)
+    if not sel.any():
+        return
+    fig, ax = plt.subplots(figsize=(8, 5))
+    x = score[sel]
+    bins = np.linspace(min(np.percentile(x, 0.5), 0), max(np.percentile(x, 99.5), 2 * DISTURB_SHAPE), 120)
+    ax.hist(x, bins=bins, color='grey', alpha=0.8)
+    dist = np.isin(label[sel], [CLASSES.index('interacting'), CLASSES.index('interacting_single')])
+    ax.hist(x[dist], bins=bins, color='C3', alpha=0.8, label=f'disturbed ({100 * dist.mean():.1f}%)')
+    ax.axvline(DISTURB_SHAPE, color='r', ls='--',
+               label=f'threshold {DISTURB_SHAPE} (with >= {DISTURB_NSIGMA:g}x the twins\' spread '
+                     f'and tidal flux >= {DISTURB_TIDAL})')
+    ax.set_xlabel('disturbance score: shape asymmetry minus that of the noise twin')
+    ax.set_ylabel('galaxies (no star companion)')
+    ax.legend()
     fig.tight_layout()
     fig.savefig(path, dpi=100)
     plt.close(fig)
@@ -649,9 +541,10 @@ def plot_psf_check(psf, fwhm, diag, band_names, path):
 # Driver
 # --------------------------------------------------------------------------
 def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threads, catalog_path,
-               id_col, available_bands, rgb_band_indices, mono_band_index, refine_train_size=None,
-               subset_seed=42, k_level1=(3, 15), k_level2=(3, 15), montage_max_workers=24):
-    """Run the refinement on a finished run. Returns the output path."""
+               id_col, available_bands, rgb_band_indices, mono_band_index, psf_path=None,
+               montage_max_workers=24):
+    """Run the refinement on a finished run. Returns the output path.
+    ``psf_path``: optional PSF file (FITS or .npz, see ``load_psf``)."""
     if not refine_clusters:
         raise ValueError("refine_clusters is empty: list the cluster labels to refine.")
     vis_i = available_bands.index('VIS') if 'VIS' in available_bands else 0
@@ -662,14 +555,13 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
     print(f"model {run_number}: REFINING {n} galaxies of clusters {sorted(int(c) for c in refine_clusters)} "
           f"(run made in mode '{source}')")
 
-    fit_settings = {
+    settings = {
         'version': VERSION, 'refine_clusters': sorted(int(c) for c in refine_clusters),
-        'k_level1': [int(k) for k in k_level1], 'k_level2': [int(k) for k in k_level2],
         'vis_index': vis_i, 'red_index': red_i, 'constants': _constants(),
-        'refine_train_size': None if source == 'full' or refine_train_size is None else int(refine_train_size),
-        'subset_seed': int(subset_seed), 'path_data_dir': os.path.abspath(path_data_dir),
+        'disturb_shape': DISTURB_SHAPE, 'disturb_nsigma': DISTURB_NSIGMA, 'disturb_tidal': DISTURB_TIDAL, 'path_data_dir': os.path.abspath(path_data_dir),
+        'psf_path': os.path.abspath(psf_path) if psf_path else None,
+        'source': source, 'n_marked': n, 'object_ids_sha256': _sha(table['object_id']),
     }
-    settings = dict(fit_settings, source=source, n_marked=n, object_ids_sha256=_sha(table['object_id']))
     out_path = os.path.join(path_model_dir, f'final_morph_clust{run_number}_refined.npz')
     if os.path.exists(out_path):
         try:
@@ -684,7 +576,8 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
     work_dir = os.path.join(path_model_dir, f'_refine_work_{run_number}')
     marker = os.path.join(work_dir, 'WORK_SETTINGS.json')
     work_settings = {k: settings[k] for k in ('version', 'source', 'n_marked', 'object_ids_sha256',
-                                              'vis_index', 'red_index', 'constants', 'path_data_dir')}
+                                              'vis_index', 'red_index', 'constants', 'path_data_dir',
+                                              'psf_path')}
     if os.path.exists(marker):
         with open(marker) as f:
             if json.load(f) != work_settings:
@@ -694,66 +587,60 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
     with open(marker, 'w') as f:
         json.dump(work_settings, f, indent=2)
 
-    # Fit sample: all marked galaxies (full) or a random sample (train_and_predict).
-    rng = np.random.default_rng(subset_seed)
-    if source == 'train_and_predict' and refine_train_size is not None and int(refine_train_size) < n:
-        sample = np.sort(rng.choice(n, int(refine_train_size), replace=False))
+    # ---- PSF: the user's file, else built from the sample, else the default ----
+    work_psf = os.path.join(work_dir, 'psf.npz')
+    if psf_path:
+        psf, fwhm = load_psf(psf_path, available_bands)
+        psf_source = os.path.abspath(psf_path)
+        print(f"model {run_number}: PSF read from {psf_path}; FWHM per band [px]: {np.round(fwhm, 2).tolist()}")
+    elif os.path.exists(work_psf):
+        with np.load(work_psf, allow_pickle=True) as d:
+            psf, fwhm, psf_source = d['psf'], d['fwhm'], str(d['source'])
     else:
-        sample = np.arange(n)
+        why = None
+        try:
+            psf, fwhm, diag = build_psf(table, np.arange(n), path_data_dir, vis_i, red_i, len(available_bands),
+                                        threads, PSF_SEED)
+            if diag['n_used'] < PSF_MIN_STARS:
+                why = f"only {diag['n_used']} usable PSF stars (< {PSF_MIN_STARS})"
+            else:
+                psf_source = 'built from the sample'
+                plot_psf_check(psf, fwhm, diag, available_bands,
+                               os.path.join(path_model_dir, f'refined_psf_check_model_{run_number}.png'))
+        except RuntimeError as e:
+            why = str(e)
+        if why is not None:
+            try:
+                psf, fwhm = load_psf(DEFAULT_PSF, available_bands)
+            except (ValueError, OSError) as e:
+                raise RuntimeError(f"No PSF could be built from the sample ({why}), and the default Euclid "
+                                   f"PSF cannot be used for these bands ({e}). Give a PSF file as "
+                                   "refine_psf_path.") from None
+            psf_source = 'default Euclid DR1 PSF ' + DEFAULT_PSF
+            print(f"model {run_number}: WARNING: no PSF from the sample ({why}); using the default Euclid "
+                  f"DR1 PSF shipped with the code ({DEFAULT_PSF}), valid for Euclid MER cutouts at "
+                  f"0.1 arcsec/px. For other data set refine_psf_path to your own PSF (FITS).")
+        np.savez(work_psf, psf=psf, fwhm=fwhm, source=psf_source)
+    np.savez(os.path.join(path_model_dir, f'refined_psf_model_{run_number}.npz'), psf=psf, fwhm=fwhm,
+             bands=np.array(available_bands), source=psf_source)
 
-    # Reuse a fitted model (train_and_predict only) while its settings match.
-    fitted_path = os.path.join(path_model_dir, 'fitted_model', 'refine_model.npz')
-    model = None
-    if source == 'train_and_predict' and os.path.exists(fitted_path):
-        with np.load(fitted_path, allow_pickle=True) as d:
-            if json.loads(str(d['fit_settings'])) == fit_settings:
-                model = {k: d[k] for k in d.files if k != 'fit_settings'}
-                print(f"model {run_number}: reusing the fitted refinement model {fitted_path}")
-
-    # ---- PSF ----
-    psf_path = os.path.join(work_dir, 'psf.npz')
-    if model is not None:
-        psf, fwhm = model['psf'], model['psf_fwhm']
-    elif os.path.exists(psf_path):
-        with np.load(psf_path, allow_pickle=True) as d:
-            psf, fwhm = d['psf'], d['fwhm']
-    else:
-        # The PSF uses up to PSF_SAMPLE of *all* marked galaxies (more stars
-        # than the training sample alone), not only the fitting sample.
-        psf, fwhm, diag = build_psf(table, np.arange(n), path_data_dir, vis_i, red_i, len(available_bands),
-                                    threads, subset_seed)
-        plot_psf_check(psf, fwhm, diag, available_bands,
-                       os.path.join(path_model_dir, f'refined_psf_check_model_{run_number}.png'))
-        np.savez(psf_path, psf=psf, fwhm=fwhm)
-
-    # ---- measurements ----
+    # ---- measurements and classes ----
     F, META, measured = measure_all(table, work_dir, path_data_dir, vis_i, red_i, psf, fwhm, threads)
     print(f"model {run_number}: measured {int(measured.sum())} of {n} galaxies")
-
-    # ---- clustering ----
-    if model is None:
-        fit_rows = sample[measured[sample]]
-        model = fit_model(F, fit_rows, k_level1, k_level2, run_number, path_model_dir)
-        model['psf'], model['psf_fwhm'] = psf, fwhm
-        if source == 'train_and_predict':
-            os.makedirs(os.path.dirname(fitted_path), exist_ok=True)
-            np.savez(fitted_path[:-4] + '.tmp.npz', fit_settings=json.dumps(fit_settings), **model)
-            os.replace(fitted_path[:-4] + '.tmp.npz', fitted_path)
-    label, sil, rclass, score = predict(F, np.flatnonzero(measured), model)
-    group_class = model['group_class']
-    for c in ('star_blend', 'interacting', 'interacting_single', 'galaxy_blend', 'single'):
-        gs = np.flatnonzero(group_class == c)
-        print(f"model {run_number}: {c}: groups {gs.min()}-{gs.max()}, {int((rclass == c).sum())} galaxies")
+    label, rclass, score = classify(F, measured)
+    for c in CLASSES + ('unmeasured',):
+        k = int((rclass == c).sum())
+        print(f"model {run_number}: {c}: {k} galaxies ({100 * k / max(n, 1):.1f}%)")
 
     # ---- viewing aids ----
-    plot_group_summary(F, label, group_class,
-                       os.path.join(path_model_dir, f'refined_group_summary_model_{run_number}.png'))
-    make_montages(table, label, sil, score, META, group_class, run_number, path_model_dir, path_data_dir,
+    plot_class_summary(F, label, os.path.join(path_model_dir, f'refined_class_summary_model_{run_number}.png'))
+    plot_disturbance(score, label, os.path.join(path_model_dir, f'refined_disturbance_model_{run_number}.png'))
+    make_montages(table, label, score, META, run_number, path_model_dir, path_data_dir,
                   rgb_band_indices, mono_band_index, vis_i, min(threads, montage_max_workers or threads))
 
     # ---- the data product ----
     arrays = {'object_id': table['object_id'].to_numpy(), 'orig_label': table['orig_label'].to_numpy(np.int32),
-              'refined_label': label, 'refined_class': rclass, 'refined_silhouette': sil,
+              'refined_label': label, 'refined_class': rclass,
               'disturbance_score': score.astype(np.float32), 'features': F.astype(np.float32),
               'feature_names': np.array(rm.FEATURE_NAMES)}
     reserved = set(arrays) | {'refine_settings'}

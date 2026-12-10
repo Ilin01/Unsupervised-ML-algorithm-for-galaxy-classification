@@ -90,7 +90,7 @@ Set `mode` in `ml_script.py`:
 | Outputs | see [Outputs](#outputs) | see [Outputs](#outputs) |
 | Montages | all clusters | for the training sample, if `train_montages = True` |
 
-A third mode, `mode = "refine"`, re-clusters the galaxies of clusters you mark as blended or interacting; see [below](#mode--refine-blend--interaction-refinement).
+A third mode, `mode = "refine"`, sorts the galaxies of clusters you mark as blended or interacting into star blends, interacting pairs, disturbed singles, galaxy blends and singles; see [below](#mode--refine-blend--interaction-refinement).
 
 ### `mode = "train_and_predict"`
 
@@ -113,35 +113,38 @@ train_montages = True           # montages for the training sample
 
 ### `mode = "refine"` (blend / interaction refinement)
 
-An optional extra step, run **after** `full` or `train_and_predict`, once you have looked at the montages. Put the cluster numbers you found to be blended or interacting in `refine_clusters`. Their galaxies are re-clustered on new measurements taken from the images only (no catalogue information), to separate **blends with stars**, **galaxy pairs / blends**, and **interacting galaxies** (tidal tails, bridges, distorted pairs). Stages 1–8 are not rerun. The step reads `final_morph_clust<run>.npz` (full) or the `predictions/` batches (train_and_predict); which one is detected automatically.
+An optional extra step, run **after** `full` or `train_and_predict`, once you have looked at the montages. Put the cluster numbers you found to be blended or interacting in `refine_clusters`. Their galaxies are measured again from the images only (no catalogue information) and sorted into five classes by fixed rules. Stages 1–8 are not rerun. The step reads `final_morph_clust<run>.npz` (full) or the `predictions/` batches (train_and_predict); which one is detected automatically.
 
-1. **Empirical PSF.** Euclid PSF models are not used. Unsaturated point-like companions with S/N ≥ 50 are picked from the stellar locus of the FWHM distribution, and their median stack is used as the PSF of each band.
-2. **Components.** Inside the 1σ cutout mask, the VIS image is segmented into the target and its companions (detection at 3σ, deblending, and a watershed so every masked pixel belongs to one component). Touching components separated only by a shallow saddle are merged: when the fainter peak rises less than 50 % above the saddle between the two, they are one object (a spiral arm, a star-forming knot or a piece of a disc). A compact bump at least 10σ above the saddle, such as a star or a nucleus on top of a bright galaxy, is always kept. Satellite and cosmic-ray trails (companions with axis ratio < 0.1 and at least 60 px long) are removed from the mask before anything else. Small edge fragments are merged into their neighbour, and clumps inside the target's $r_{80}$ ellipse holding less than 5 % of its flux stay part of the target.
-3. **Star test** of each companion (up to 6, brightest first), against the PSF: point-source vs. extended fit (`size_ratio`, `psf_likeness`), core concentration relative to the PSF, diffraction-spike power, colour-ring index (the VIS/NIR width ratio of a star follows the PSF ratio; a star needs 0.7–1.8), saturated flat-core size (only for peaks ≥ 100σ), and colour.
-4. **Interaction measurements** on VIS with star-like companions subtracted: target asymmetry (total, outer, shape) with other components excluded symmetrically; tidal structures in the residual of the 180° rotation outside $r_{80}$ (area, flux, elongation, length); lopsidedness ($a_1$) and centre shift; for the main galaxy companion its separation, flux ratio, tidal index, a bridge ratio (light between the pair over the sum of the two mirrored profiles), aligned $a_1$/$a_2$ modes and colour difference.
-5. **Classes, then sub-groups.** Every galaxy is put in one of five classes, and K-Means then finds sub-groups within the classes that have them. The number of sub-groups is chosen by the silhouette score within each class, skipping any k that leaves a sub-group with less than 1 % of its class (or fewer than 10 galaxies):
+| Class | Rule |
+|---|---|
+| `star_blend` | a companion passed the star test |
+| `interacting` | no star companion; **disturbed**; with a galaxy companion |
+| `interacting_single` | disturbed; no galaxy companion (tidal features around one galaxy, or a companion outside the cutout) |
+| `galaxy_blend` | not disturbed; with a galaxy companion |
+| `single` | not disturbed; no galaxy companion |
 
-   | Class | Rule | Sub-grouped on |
-   |---|---|---|
-   | `star_blend` | a companion passed the star test (decided galaxy by galaxy) | star measurements (`refine_k_level1`) |
-   | `interacting` | no star companion, disturbance score above the threshold, a galaxy companion | pair geometry + disturbance (`refine_k_level2`) |
-   | `interacting_single` | disturbed, no galaxy companion (e.g. tidal features around one galaxy) | one group |
-   | `galaxy_blend` | undisturbed, with a galaxy companion | pair geometry (`refine_k_level2`) |
-   | `single` | undisturbed, no galaxy companion | one group |
+Nothing is fitted, so a galaxy gets the same class whatever sample it is in, and the same rules hold for massive galaxies and dwarfs, nearby or distant. The step was calibrated by eye on Euclid galaxies from 10⁷ to 10¹² M☉ at z < 0.5. Images alone cannot tell a chance projection from a physical pair that shows no tidal features yet, so `interacting` means *visibly disturbed*, and `galaxy_blend` can still contain physical pairs at an early stage. Disturbance that the survey cannot see (features below the 1σ mask, e.g. faint tails at higher redshift) is not counted.
 
-   The **disturbance score** is the first principal component of the scaled shape asymmetry, outer asymmetry, tidal area and flux, bridge ratio and aligned lopsidedness. Its threshold is set by the data: a two-component Gaussian mixture is fitted to the score, and the threshold is where the more disturbed component becomes the more probable one (see `refined_disturbance_model_<run>.png`). Groups are numbered in the class order above.
+1. **PSF.** Euclid PSF models are not used. Unsaturated point-like companions with S/N ≥ 50 are picked from the stellar locus of the FWHM distribution, and their median stack is the PSF of each band. If fewer than 20 usable stars are found (small cutouts, e.g. dwarf galaxies, rarely hold one), the **default Euclid DR1 PSF** shipped in `gal_clustering/data/euclid_dr1_psf.fits` is used instead, with a warning in the log. It is the median of 1,495 stars from 30,000 DR1 cutouts (VIS, Y, J, H at 0.1″/px; FWHM 2.09, 4.95, 5.16, 5.44 px), so it suits Euclid MER cutouts only. You can always give **your own PSF** as `refine_psf_path`:
+   * a FITS file with one image extension per band, named by `EXTNAME` (e.g. `VIS`, `Y`, `J`, `H`; case does not matter; extra bands are ignored), or one 3D cube `(n_bands, ny, nx)` with the bands in `available_bands` order or named by header keywords `BAND1`, `BAND2`, …;
+   * or the `refined_psf_model_<run>.npz` of an earlier refine run.
 
-   Images alone cannot tell a chance projection from a physical pair that shows no tidal features yet. So `interacting` means *visibly disturbed*, and `galaxy_blend` can still contain some physical pairs at an early stage.
-6. In `train_and_predict` mode the model is fitted on `refine_train_size` randomly drawn marked galaxies (`subset_seed`), all marked galaxies are labelled, and the model is kept in `fitted_model/refine_model.npz`, so later runs with the same settings label new galaxies with the same groups. In `full` mode all marked galaxies are used and the model is not kept.
+   Each band must be a square stamp with an odd number of pixels, the PSF centred on the central pixel, at the **same pixel scale as the cutouts**; it is cut or padded to 25×25 and normalised. The PSF used is always saved as `refined_psf_model_<run>.npz`.
+2. **Components.** Inside the 1σ cutout mask, VIS is smoothed by 1.5 px and segmented into the target and its companions: detection at 5× the noise of the smoothed image (≈ 0.94σ raw, so faint extended companions are found), deblending, and a watershed so every masked pixel belongs to one component. Touching components separated only by a shallow saddle are merged: when the fainter peak rises less than 50 % above the saddle between the two, they are one object (a spiral arm, a star-forming knot or a piece of a disc). A compact bump at least 10σ above the saddle, such as a star or a nucleus on top of a bright galaxy, is always kept. Satellite and cosmic-ray trails (axis ratio < 0.1, at least 30 px long) are removed from the mask. Components smaller than one PSF area (15 px) or with an integrated S/N below 10 are edge-noise fragments and join their neighbour. Clumps inside the target's $r_{80}$ ellipse holding less than 5 % of its flux stay part of the target.
+3. **Star test** of each companion (up to 6, brightest first), against the PSF: point-source vs. extended fit (`size_ratio`, `psf_likeness`), core concentration relative to the PSF, diffraction-spike power, colour-ring index (the VIS/NIR width ratio of a star follows the PSF ratio), saturated flat-core size (only for peaks ≥ 100σ), and colour. A companion is a star if it has a flat (saturated) core of ≥ 5 pixels (≥ 3 if it is at least 2× brighter than the target; broad cores of bright galaxies also have 3–4 near-peak pixels); or is a bright point source (≥ 2× the target's flux, peak ≥ 100σ, `size_ratio` < 1.15, PSF-like core; the ring index is not used, as a bright star's wide NIR wings push it far above a faint star's); or is point-like with a ring index of 0.7–1.8 and a PSF-like core.
+4. **Disturbance.** Every asymmetry and tidal measurement of the target (with star-like companions subtracted and other components excluded symmetrically) is compared with that of its **symmetric noise twins**: the same galaxy made exactly 180°-symmetric, given new noise and cut at 1σ like the cutouts, five times. A pixel whose 180° partner lies outside the mask counts that partner as 1σ, not 0, and the outline used for the shape asymmetry is that of the light smoothed by 1 px at 0.7σ. So noise and the ragged 1σ mask edge do not count as disturbance, however small or faint the galaxy is. A galaxy is **disturbed** when both
+   * the outline of its light is asymmetric: shape asymmetry ≥ 0.15 above the twins' and ≥ 3× the twins' spread; and
+   * a coherent tidal structure (tail, plume, bridge, shell) outside its $r_{80}$ ellipse holds ≥ 2 % of its flux beyond what the twins show.
 
-Measurements are written in chunks to a temporary `_refine_work_<run>/` folder, so an interrupted run resumes where it stopped; the folder is deleted at the end. A rerun with identical settings and galaxies is skipped. Expect roughly 0.2–1 s per galaxy and core, so use Slurm for large samples.
+   The second condition keeps out galaxies that are irregular or clumpy all over, common among dwarfs, but show no tidal feature.
+5. **Pair measurements** for the main galaxy companion (separation, flux ratio, tidal index, bridge ratio, aligned $a_1$/$a_2$ modes, colour difference) are kept in `features` for your own selections.
+
+Measurements are written in chunks to a temporary `_refine_work_<run>/` folder, so an interrupted run resumes where it stopped; the folder is deleted at the end. A rerun with identical settings and galaxies is skipped. Expect roughly 0.1–0.5 s per galaxy and core, so use Slurm for large samples.
 
 ```python
 mode = 'refine'
 refine_clusters = [85, 87, 88]  # clusters you labelled as blended / interacting
-refine_train_size = 200_000     # train_and_predict only: galaxies the refinement model is fitted on
-refine_k_level1 = (3, 15)       # sub-groups tried within the star blends
-refine_k_level2 = (3, 15)       # sub-groups tried within each of the interacting and galaxy-blend classes
+refine_psf_path = None          # None: from the cutouts (default Euclid PSF if too few stars); or your PSF (FITS)
 ```
 
 ---
@@ -223,21 +226,18 @@ labels = pd.concat([pd.DataFrame(p) for p in parts], ignore_index=True)
 ```
 model_<run>/
 ├── final_morph_clust<run>_refined.npz            # the single data product (one row per marked galaxy)
-├── silhouette_curve_refined_stars_model_<run>.png
-├── silhouette_curve_refined_interacting_model_<run>.png
-├── silhouette_curve_refined_blends_model_<run>.png
-├── refined_disturbance_model_<run>.png           # disturbance-score distribution and its threshold
-├── refined_group_summary_model_<run>.png         # median measurements per refined group
+├── refined_psf_model_<run>.npz                   # the PSF used and its source (reusable as refine_psf_path)
 ├── refined_psf_check_model_<run>.png             # empirical PSF per band and its FWHM selection
-├── montage_<run>_refined_<style>/group_<G>_<style>.png   # styles: rgb, mono, unsharp_large, unsharp_small, lsb
-└── fitted_model/refine_model.npz                 # train_and_predict only
+├── refined_disturbance_model_<run>.png           # disturbance scores and the threshold
+├── refined_class_summary_model_<run>.png         # median measurements per class
+└── montage_<run>_refined_<style>/<class>_<style>.png   # styles: rgb, mono, unsharp_large, unsharp_small, lsb
 ```
 
 | File | Content |
 |---|---|
-| `final_morph_clust<run>_refined.npz` | `object_id`, `orig_label` (main cluster), `refined_label`, `refined_class` (one of the five classes), `refined_silhouette` (within the galaxy's class; NaN in `interacting_single` and `single`, which have no sub-groups; the original silhouette is not kept), `disturbance_score` (NaN for star blends), `features` (float32, `(n_galaxies, 37)`, the refinement measurements; `f_trail` = 1 if a satellite or cosmic-ray trail was removed), `feature_names`, **every column of the input catalogue** (a clashing name is stored as `catalogue_<name>`), and `refine_settings` (JSON text). Galaxies whose cutout could not be measured have `refined_label = -1`. |
-| montages | Per refined group: the 10 highest-silhouette galaxies, 10 random (seeded) middle ones and the 10 lowest (all members for groups smaller than 30). The title gives the group's class; the two single-group classes are ordered by disturbance score instead of silhouette; the companion the label is based on is circled in yellow (not in `lsb`). The `lsb` style is an inverted log stretch of VIS from the 1σ level, to show tails and bridges. |
-| `refined_group_summary_model_<run>.png` | Median of the key measurements per refined group, coloured by distance from the overall median, to help name the groups. |
+| `final_morph_clust<run>_refined.npz` | `object_id`, `orig_label` (main cluster), `refined_label` (0–4 in the class order above, −1 = mask too small to measure), `refined_class` (the class name, or `unmeasured`), `disturbance_score` (shape asymmetry above the noise twins'), `features` (float32, `(n_galaxies, 44)`, the refinement measurements; `x_*` are excesses over the noise twins, `f_trail` = 1 if a trail was removed), `feature_names`, **every column of the input catalogue** (a clashing name is stored as `catalogue_<name>`), and `refine_settings` (JSON text). |
+| montages | One per class and style: 30 galaxies of the class drawn at random (seeded), ordered by disturbance score, so the montage shows what a typical member looks like. The companion the class is based on is circled in yellow (not in `lsb`). The `lsb` style is an inverted log stretch of VIS from the 1σ level, to show tails and bridges. |
+| `refined_class_summary_model_<run>.png` | Median of the key measurements per class, coloured by distance from the overall median. |
 
 ---
 

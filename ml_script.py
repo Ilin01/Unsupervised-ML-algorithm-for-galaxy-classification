@@ -119,10 +119,10 @@ z_max = 0.5
 #                       label every selected galaxy in RA batches, one output file
 #                       per batch in <path_model_dir>/predictions/.
 # 'refine'            : after a finished 'full' or 'train_and_predict' run of the same
-#                       run_number, re-cluster the galaxies of the clusters listed in
-#                       refine_clusters (blended / interacting ones) on new image
-#                       measurements, separating star blends, galaxy pairs and
-#                       interacting systems -> final_morph_clust<run>_refined.npz.
+#                       run_number, sort the galaxies of the clusters listed in
+#                       refine_clusters (blended / interacting ones), from new image
+#                       measurements, into star blends, interacting pairs, disturbed
+#                       singles, galaxy blends and singles -> final_morph_clust<run>_refined.npz.
 #                       Stages 1-8 are not repeated.
 mode = 'full'
 train_subset_size = 1_000_000   # train_and_predict: galaxies in the training sample (must be > 500)
@@ -133,10 +133,9 @@ train_montages = True           # train_and_predict: also draw Stage 7 montages 
 
 # --- Refinement (mode = 'refine') ---
 refine_clusters = []            # labels of the clusters to refine, e.g. [85, 87, 88]
-refine_train_size = 200_000     # train_and_predict runs: marked galaxies used to fit the refinement (seed: subset_seed);
-                                # the fitted model then labels all marked galaxies. Ignored for 'full' runs (all are used).
-refine_k_level1 = (3, 15)       # sub-groups tried within the star blends
-refine_k_level2 = (3, 15)       # sub-groups tried within each of the interacting and galaxy-blend classes
+refine_psf_path = None          # None: build the PSF from the cutouts (too few stars, e.g. dwarfs: the default Euclid
+                                # DR1 PSF shipped with the code is used). Or your own PSF: a FITS file with one image
+                                # extension per band named by EXTNAME (VIS, Y, J, H), same pixel scale as the cutouts
 
 # Run classification pipeline
 # (The __main__ guard is required because the pipeline uses multiprocessing:
@@ -177,7 +176,5 @@ if __name__ == '__main__':
         max_batch_galaxies=max_batch_galaxies,
         train_montages=train_montages,
         refine_clusters=refine_clusters,
-        refine_train_size=refine_train_size,
-        refine_k_level1=refine_k_level1,
-        refine_k_level2=refine_k_level2
+        refine_psf_path=refine_psf_path
     )
