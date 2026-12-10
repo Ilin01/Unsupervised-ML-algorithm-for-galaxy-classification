@@ -135,8 +135,8 @@ train_montages = True           # train_and_predict: also draw Stage 7 montages 
 refine_clusters = []            # labels of the clusters to refine, e.g. [85, 87, 88]
 refine_train_size = 200_000     # train_and_predict runs: marked galaxies used to fit the refinement (seed: subset_seed);
                                 # the fitted model then labels all marked galaxies. Ignored for 'full' runs (all are used).
-refine_k_level1 = (5, 30)       # numbers of groups tried at level 1 (star blends); >= 5 lets saturated stars form their own groups
-refine_k_level2 = (5, 30)       # numbers of groups tried at level 2 (pairs / interactions)
+refine_k_level1 = (3, 15)       # sub-groups tried within the star blends
+refine_k_level2 = (3, 15)       # sub-groups tried within each of the interacting and galaxy-blend classes
 
 # Run classification pipeline
 # (The __main__ guard is required because the pipeline uses multiprocessing:

@@ -24,7 +24,8 @@ Per galaxy (``measure_galaxy``)
 2. Components: VIS smoothed by a 1.5 px Gaussian, sources detected at 3 sigma
    (>= 5 px) and split with ``photutils`` ``deblend_sources``; every masked
    pixel is then given to a component by a watershed. The component at the
-   cutout centre is the target. Touching components whose fainter peak rises
+   cutout centre is the target. Very thin, long companions (axis ratio < 0.1,
+   >= 60 px) are trails and leave the mask (flag f_trail). Touching components whose fainter peak rises
    less than 50% above the saddle between them are merged (arms, knots, disc
    pieces), unless it is a compact bump >= 10 sigma above the saddle (a star or
    nucleus on a galaxy). A component inside the target's r80 ellipse
@@ -64,6 +65,9 @@ DEBLEND_CONTRAST = 0.03   # smaller = split more aggressively (0.005 cuts spiral
 FRAG_MIN_NPIX = 15        # smaller components (or peak < FRAG_MIN_SNR) are edge-noise fragments
 FRAG_MIN_SNR = 5.0
 CLUMP_FLUX_FRAC = 0.05    # companions inside the target's r80 below this flux fraction are clumps
+TRAIL_Q_MAX = 0.1         # satellite / cosmic-ray trails: companions thinner than this axis ratio
+TRAIL_MIN_LEN = 60        # and at least this long (px) are removed as artefacts (trails measured:
+                          # q 0.03-0.06, 100-300 px; thin edge-on galaxies q >= 0.19)
 SADDLE_MIN_CONTRAST = 0.5 # neighbouring components whose fainter peak rises less than this fraction
                           # above the saddle between them are one object (arm, knot, disc piece);
                           # measured: pieces of one galaxy 0.04-0.49, real companions 0.55-0.99
@@ -73,7 +77,9 @@ BUMP_MAX_AREA = 30        # the galaxy): >= this many sigma above the saddle, wi
 MAX_STAR_TESTS = 6        # star test on the N brightest companions
 PSF_HALF = 12             # PSF / star-test stamps are (2*PSF_HALF+1)^2 = 25x25 px
 STAR_SIZE_MAX = 1.3       # provisional star: size_ratio below this ...
-STAR_RING_MIN = 0.7       # ... and ring_index above this (or not measurable)
+STAR_RING_MIN = 0.7       # ... and ring_index in [STAR_RING_MIN, STAR_RING_MAX]: a star's VIS/NIR
+STAR_RING_MAX = 1.8       # width ratio follows the PSF's (clean stars: 0.9-1.6; compact sources
+                          # whose NIR light is mixed with the host galaxy's give 3-5)
 STAR_CORE_MIN = 0.85      # ... and core concentration >= this fraction of the PSF's own
 STAR_NFLAT_MIN = 3        # or a flat (saturated) core of at least this many pixels
 SAT_MIN_SNR = 100         # ... counted only for peaks this far above the noise (saturation needs a bright source)
@@ -96,7 +102,7 @@ FEATURE_NAMES = (
     's_n_flat', 's_colour', 's_sep', 's_flux_ratio',
     'p_sep', 'p_flux_ratio', 'p_theta', 'p_bridge', 'p_a1_align', 'p_a2_align',
     'p_shift_par', 'p_A_max', 'p_A_shape_max', 'p_dcolour',
-    'f_has_companion', 'f_has_gal_comp', 'f_ring_measured', 'f_asym_ok',
+    'f_has_companion', 'f_has_gal_comp', 'f_ring_measured', 'f_asym_ok', 'f_trail',
 )
 N_FEATURES = len(FEATURE_NAMES)
 FI = {n: i for i, n in enumerate(FEATURE_NAMES)}
@@ -360,7 +366,7 @@ def _merge_low_contrast(sm, labels, t, sigma):
         peak[keep] = max(peak[keep], peak.pop(drop))
 
 
-def find_components(vis, mask_c, sigma):
+def find_components(vis, mask_c, sigma, trails=None):
     """Split the masked VIS image into components.
 
     Returns (labels, comps, target_label): labels is an int map (0 = outside
@@ -395,6 +401,24 @@ def find_components(vis, mask_c, sigma):
                 return labels, {}, 0
             d = [np.hypot(*(np.array(ndimage.center_of_mass(labels == k)) - (cy0, cx0))) for k in lab_ids]
             t = lab_ids[int(np.argmin(d))]
+    # Trails (satellites, cosmic rays): very thin and long components are
+    # artefacts; their pixels leave the mask before anything is merged.
+    n_trail = 0
+    for k in np.unique(labels[labels > 0]):
+        if k == t:
+            continue
+        sel = labels == k
+        if sel.sum() < TRAIL_MIN_LEN:
+            continue
+        F_, cy_, cx_, q_, pa_ = _moments(vis, sel, yy, xx)
+        if q_ >= TRAIL_Q_MAX:
+            continue
+        u = (xx[sel] - cx_) * np.cos(pa_) + (yy[sel] - cy_) * np.sin(pa_)
+        if u.max() - u.min() >= TRAIL_MIN_LEN:
+            labels[sel] = 0
+            n_trail += 1
+    if trails is not None:
+        trails.append(n_trail)
     labels = _merge_low_contrast(sm, labels, int(t), sigma)
 
     comps = {}
@@ -510,13 +534,13 @@ def is_star_like(st):
     and to subtract stars before the interaction measurements).
 
     A flat (saturated) core, or point-like in VIS *and* a measured colour-ring
-    index close to that of a star *and* a core concentration matching the PSF.
+    index close to that of a star (between STAR_RING_MIN and STAR_RING_MAX) *and* a core concentration matching the PSF.
     Faint point-like companions whose ring index cannot be measured are not
     called stars: they cannot be told apart from unresolved star-forming knots."""
     if np.isfinite(st['n_flat']) and st['n_flat'] >= STAR_NFLAT_MIN:
         return True
     return (np.isfinite(st['size_ratio']) and st['size_ratio'] < STAR_SIZE_MAX
-            and np.isfinite(st['ring_index']) and st['ring_index'] > STAR_RING_MIN
+            and np.isfinite(st['ring_index']) and STAR_RING_MIN < st['ring_index'] < STAR_RING_MAX
             and np.isfinite(st.get('core_rel', np.nan)) and st['core_rel'] >= STAR_CORE_MIN)
 
 
@@ -707,7 +731,8 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
         return None, None
     sigma = noise_sigma(vis, mask)
     mask_c = clean_mask(mask)
-    labels, comps, t = find_components(vis, mask_c, sigma)
+    trails = []
+    labels, comps, t = find_components(vis, mask_c, sigma, trails)
     if t == 0:
         return None, None
     T = comps[t]
@@ -756,6 +781,7 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
         f[FI['t_tidal_area']], f[FI['t_tidal_flux']] = td['area'], td['flux']
         f[FI['t_tidal_elong']], f[FI['t_tidal_length']] = td['elong'], td['length']
     f[FI['f_asym_ok']] = float(asym_ok)
+    f[FI['f_trail']] = float(bool(trails and trails[0] > 0))
     if at is not None:
         Jt = symmetric_fill(work, labels, t, at)
         a1, ph1, a2, ph2, sh = fourier_shift(Jt, T['cy'], T['cx'], r_ell_t, T['r50'], T['r80'])

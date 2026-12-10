@@ -100,8 +100,8 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
                  montage_max_workers=24, measure_ram=False, mode='full', ra_col='RA',
                  train_subset_size=None, subset_seed=42, ra_step_deg=10.0,
                  max_batch_galaxies=500_000, train_montages=True, morphology_band=None,
-                 refine_clusters=None, refine_train_size=None, refine_k_level1=(5, 30),
-                 refine_k_level2=(5, 30)):
+                 refine_clusters=None, refine_train_size=None, refine_k_level1=(3, 15),
+                 refine_k_level2=(3, 15)):
     """Run the unsupervised galaxy-classification pipeline.
 
     ``catalog_path`` may be one .csv/.npz file, a list/tuple of .npz files, a
@@ -126,8 +126,9 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
     groups) into ``final_morph_clust<run>_refined.npz`` (see
     ``code/refine_blends.py``). For a train_and_predict run the model is fitted
     on ``refine_train_size`` of them (``subset_seed``) and labels all of them.
-    ``refine_k_level1`` / ``refine_k_level2`` are the (min, max) numbers of
-    groups tried at each level.
+    ``refine_k_level1`` is the (min, max) number of sub-groups tried for the
+    star blends, ``refine_k_level2`` for each of the interacting and the
+    galaxy-blend classes.
 
     ``morphology_band`` is the band (one of ``available_bands``) on which the
     10 global morphology parameters are measured. ``None`` (default) uses the
