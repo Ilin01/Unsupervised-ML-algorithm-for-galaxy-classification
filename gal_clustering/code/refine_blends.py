@@ -1,7 +1,10 @@
 """
 ``mode='refine'``: sort the galaxies of chosen ("marked") morphological
-clusters into five classes: star blends, interacting pairs, disturbed single
-galaxies, galaxy blends without visible interaction, and single galaxies.
+clusters into ten classes: interacting pairs, disturbed single galaxies,
+galaxy blends without visible interaction and single galaxies, each split
+into "no star in the image" and "_with_star" (a star blended with it), and
+'star' (the central object is a star, not a galaxy) and 'in_star_halo' (the
+galaxy lies inside a bright star's halo).
 
 It runs on a finished run in ``path_model_dir`` and never repeats Stages 1-8:
 
@@ -24,36 +27,49 @@ Steps
    resumes where it stopped.
 4. Classify by fixed rules (``classify``; nothing is fitted, so a galaxy gets
    the same class in any sample):
-     star_blend         - a companion passed the star test;
-     interacting        - otherwise, disturbed and with a galaxy companion;
+     interacting        - disturbed, with a galaxy companion;
      interacting_single - disturbed, no galaxy companion;
      galaxy_blend       - not disturbed, with a galaxy companion;
-     single             - not disturbed, no galaxy companion.
+     single             - not disturbed, no galaxy companion;
+   each with the suffix _with_star when a companion passed the star test;
+     star               - the object at the cutout centre is itself a star;
+     in_star_halo       - the galaxy lies inside the halo of a bright, spiked
+                          star (takes priority over the four classes).
+   Stars do not decide the rest: their PSF model (and, for bright stars, the
+   radial halo profile) is subtracted, their pixels, halo and spikes left
+   out before the disturbance is measured, and they are not galaxy
+   companions.
    Disturbed: the outline of the target's light is asymmetric (shape
    asymmetry above that of its symmetric noise twins - the same galaxy made
    symmetric, with new noise, cut at 1 sigma - by >= DISTURB_SHAPE and by
    >= DISTURB_NSIGMA times the twins' spread) AND a coherent tidal structure
    outside r80 holds >= DISTURB_TIDAL of the flux (beyond the twins'). Measured against the twin, noise and the ragged 1-sigma
    mask edge do not count, so the rule holds for small, faint galaxies
-   (dwarfs, distant galaxies) as for large, bright ones.
+   (dwarfs, distant galaxies) as for large, bright ones. A pair is disturbed
+   when either galaxy is (the companion measured against its own twins); a
+   galaxy whose disturbance cannot be measured is 'unmeasured'.
 5. Write the single data product and the viewing aids, then delete the work
-   folder.
+   folder. When only the class rules changed (same marked galaxies, data,
+   PSF and measurement code), a rerun reuses the measurements saved in the
+   refined catalogue and only redoes the classes, plots and montages.
 
 Outputs (in path_model_dir)
 ---------------------------
 * final_morph_clust<run>_refined.npz - one row per marked galaxy: object_id,
-  orig_label, refined_label (0-4 in the class order above, -1 = cutout too
-  small to measure), refined_class (the class name or 'unmeasured'),
-  disturbance_score (x_A_shape), features (float32, n_galaxies x
-  n_features), feature_names, every input-catalogue column, and
-  refine_settings (JSON text; a rerun with identical settings is skipped).
+  orig_label, refined_label (0-9 in the CLASSES order, -1 = cutout too
+  small or disturbance not measurable), refined_class (the class name or 'unmeasured'),
+  has_star (a star blended with the galaxy), disturbance_score (x_A_shape),
+  features (float32, n_galaxies x n_features), feature_names,
+  companion_circles (x, y, r of the star and of the galaxy companion, for
+  the montages), every input-catalogue column, and refine_settings (JSON
+  text; a rerun with identical settings is skipped).
 * refined_psf_model_<run>.npz - the PSF used (psf, fwhm), reusable as psf_path
 * refined_psf_check_model_<run>.png - the empirical PSF and its star sample
 * refined_disturbance_model_<run>.png - disturbance scores and the threshold
 * refined_class_summary_model_<run>.png - median measurements per class
 * montage_<run>_refined_<style>/<class>_<style>.png - 30 random galaxies of
   each class, styles rgb, mono, unsharp_large, unsharp_small, lsb; the
-  companion the class is based on is circled (not in lsb).
+  star is circled in cyan and the galaxy companion in yellow (not in lsb).
 """
 import gc
 import glob
@@ -75,7 +91,8 @@ import refine_measure as rm
 from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_columns
 from image_montage import make_plot_lupton, make_plot_mono, make_plot_unsharp
 
-VERSION = 3
+VERSION = 8             # classification version
+MEASURE_VERSION = 6     # measurement version (features); unchanged: measurements are reused
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
 PSF_SEED = 42
@@ -86,7 +103,11 @@ DEFAULT_PSF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
                            'data', 'euclid_dr1_psf.fits')
 
 # ---- the classes, in refined_label order ----
-CLASSES = ('star_blend', 'interacting', 'interacting_single', 'galaxy_blend', 'single')
+BASE_CLASSES = ('interacting', 'interacting_single', 'galaxy_blend', 'single')
+CLASSES = tuple(c + sfx for c in BASE_CLASSES for sfx in ('', '_with_star')) + ('star', 'in_star_halo')
+# 'star': the object at the cutout centre is itself a star (saturated, or a
+# very bright unresolved source), not a galaxy. 'in_star_halo': the galaxy lies
+# inside the halo of a bright, spiked star, so its disturbance cannot be judged.
 # A galaxy is disturbed when (1) the outline of its light is asymmetric: its
 # shape asymmetry exceeds that of its symmetric noise twins by >= DISTURB_SHAPE
 # and by >= DISTURB_NSIGMA times the twins' spread (x_A_shape, x_A_shape_err),
@@ -96,9 +117,14 @@ CLASSES = ('star_blend', 'interacting', 'interacting_single', 'galaxy_blend', 's
 # over (common among dwarfs) but show no tidal feature. See
 # refine_measure.noise_twin. Calibrated by eye on Euclid galaxies of
 # 10^7-10^12 Msun at z < 0.5.
-DISTURB_SHAPE = 0.15
+DISTURB_SHAPE = 0.06
 DISTURB_NSIGMA = 3.0
-DISTURB_TIDAL = 0.02
+DISTURB_TIDAL = 0.01
+# A galaxy is 'in_star_halo' when the visible halo of a spiked star (peak >=
+# rm.SPIKE_SNR, halo larger than the galaxy) reaches to within this many r50
+# of the galaxy's half-light ellipse (feature star_halo_reach). Calibrated by
+# eye: from about -2.5 on the galaxy sits inside the halo.
+HALO_REACH = -2.5
 MONTAGE_N = 30          # random galaxies shown per class
 STYLES = ('rgb', 'mono', 'unsharp_large', 'unsharp_small', 'lsb')
 
@@ -353,28 +379,51 @@ def measure_all(table, work_dir, path_data_dir, vis_i, red_i, psf, fwhm, threads
 # --------------------------------------------------------------------------
 # 4. Classes
 # --------------------------------------------------------------------------
+def _disturbed(score, err, tidal):
+    """The fixed disturbance rule on one galaxy's measurements (NaN: False)."""
+    score = np.nan_to_num(np.asarray(score, np.float64), nan=-np.inf)
+    err = np.nan_to_num(np.asarray(err, np.float64), nan=np.inf)
+    tidal = np.nan_to_num(np.asarray(tidal, np.float64), nan=-np.inf)
+    return (score >= DISTURB_SHAPE) & (score >= DISTURB_NSIGMA * err) & (tidal >= DISTURB_TIDAL)
+
+
 def classify(F, measured):
-    """refined_label (index into CLASSES, -1 = not measured), refined_class
-    and disturbance score of every galaxy, by fixed rules (no fitting, so a
-    galaxy gets the same class whatever sample it is in)."""
-    n = len(F)
-    score = F[:, rm.FI['x_A_shape']].astype(np.float64)
-    star = F[:, rm.FI['n_star_like']] >= 1
-    gal = F[:, rm.FI['f_has_gal_comp']] == 1
-    err = F[:, rm.FI['x_A_shape_err']].astype(np.float64)
-    tidal = np.nan_to_num(F[:, rm.FI['x_tidal_flux']].astype(np.float64), nan=-np.inf)
-    dist = (np.nan_to_num(score, nan=-np.inf) >= DISTURB_SHAPE) & \
-           (np.nan_to_num(score, nan=-np.inf) >= DISTURB_NSIGMA * np.nan_to_num(err, nan=np.inf)) & \
-           (tidal >= DISTURB_TIDAL)
-    label = np.full(n, -1, np.int32)
-    label[measured & ~star & dist & gal] = CLASSES.index('interacting')
-    label[measured & ~star & dist & ~gal] = CLASSES.index('interacting_single')
-    label[measured & ~star & ~dist & gal] = CLASSES.index('galaxy_blend')
-    label[measured & ~star & ~dist & ~gal] = CLASSES.index('single')
-    label[measured & star] = CLASSES.index('star_blend')
-    cls = np.array([CLASSES[l] if l >= 0 else 'unmeasured' for l in label], dtype='<U18')
-    score[~measured] = np.nan
-    return label, cls, score
+    """refined_label (index into CLASSES, -1 = not measured), refined_class,
+    has_star and disturbance score of every galaxy, by fixed rules (no
+    fitting, so a galaxy gets the same class whatever sample it is in).
+
+    The galaxy class (disturbed or not, galaxy companion or not) is decided
+    without the stars; a star only adds the _with_star suffix. A pair is
+    disturbed when either galaxy is (the target, or its galaxy companion
+    measured against its own noise twin: a bridge or tail can lie in either
+    galaxy's segment). When the disturbance cannot be measured (the target
+    mostly hidden by companions, and no disturbed companion) the galaxy is
+    'unmeasured'. A cutout whose central object is a star is 'star'; a
+    galaxy inside the halo of a bright, spiked star (the star's visible halo
+    reaches within HALO_REACH r50 of its half-light ellipse) is
+    'in_star_halo', whatever its disturbance.
+    The disturbance score is the larger excess of the two galaxies."""
+    col = lambda n: F[:, rm.FI[n]].astype(np.float64)
+    t_score, c_score = col('x_A_shape'), col('c_x_A_shape')
+    star = col('n_star_like') >= 1
+    gal = col('f_has_gal_comp') == 1
+    target_star = col('f_target_star') == 1
+    in_halo = col('star_halo_reach') >= HALO_REACH       # NaN (no spiked star): False
+    dist_t = _disturbed(t_score, col('x_A_shape_err'), col('x_tidal_flux'))
+    dist_c = gal & _disturbed(c_score, col('c_x_A_shape_err'), col('c_x_tidal_flux'))
+    dist = dist_t | dist_c
+    known = np.isfinite(t_score) | dist_c
+    base = np.where(dist, np.where(gal, 0, 1), np.where(gal, 2, 3))    # index into BASE_CLASSES
+    label = np.where(measured & known, 2 * base + star, -1).astype(np.int32)
+    label[measured & in_halo] = CLASSES.index('in_star_halo')
+    label[measured & target_star] = CLASSES.index('star')
+    cls = np.array([CLASSES[l] if l >= 0 else 'unmeasured' for l in label], dtype='<U32')
+    score = np.where(gal & np.isfinite(c_score), np.fmax(t_score, c_score), t_score)
+    score[label < 0] = np.nan
+    score[label == CLASSES.index('star')] = np.nan
+    has_star = (((label >= 0) & (label < CLASSES.index('star')) & star)
+                | (label == CLASSES.index('in_star_halo')))
+    return label, cls, score, has_star
 
 
 # --------------------------------------------------------------------------
@@ -413,8 +462,10 @@ def _montage_class(task):
         make_plot_lsb(im, r.object_id, 0.0, axes['lsb'].flat[i], vis_i)
         for st in STYLES:
             axes[st].flat[i].set_title(f"{r.object_id}\nshape asym. excess: {r.score:.2f}", fontsize=10)
-            if st != 'lsb' and np.isfinite(r.cx):
-                axes[st].flat[i].add_patch(Circle((r.cx, r.cy), r.cr, fill=False, color='yellow', lw=1.8))
+            if st != 'lsb':
+                for x, y, rad, col in ((r.gx, r.gy, r.gr, 'yellow'), (r.sx, r.sy, r.sr, 'cyan')):
+                    if np.isfinite(x):
+                        axes[st].flat[i].add_patch(Circle((x, y), rad, fill=False, color=col, lw=1.8))
     for st in STYLES:
         for i in range(len(df), axes[st].size):
             axes[st].flat[i].set_axis_off()
@@ -429,17 +480,25 @@ def _montage_class(task):
 def make_montages(table, label, score, meta, run_number, path_model_dir, path_data_dir,
                   rgb_i, mono_i, vis_i, workers, seed=42):
     """One montage per class and style: MONTAGE_N galaxies drawn at random
-    (seeded), ordered by the disturbance score."""
+    (seeded), ordered by the disturbance score. The star (in _with_star
+    classes) is circled in cyan, the galaxy companion in yellow; ``meta`` None
+    (an old catalogue without companion_circles) draws no circles."""
     out_dirs = {st: os.path.join(path_model_dir, f'montage_{run_number}_refined_{st}') for st in STYLES}
     for d in out_dirs.values():
         os.makedirs(d, exist_ok=True)
     df = pd.DataFrame({'object_id': table['object_id'].to_numpy(), 'tile_index': table['tile_index'].to_numpy(),
                        'label': label, 'score': score})
-    is_star = label == CLASSES.index('star_blend')
-    df['cx'] = np.where(is_star, meta[:, 0], meta[:, 3])
-    df['cy'] = np.where(is_star, meta[:, 1], meta[:, 4])
-    # Circles drawn well outside the source, so bright stars' rings do not hide them.
-    df['cr'] = np.fmax(np.where(is_star, meta[:, 2], meta[:, 5]) * 1.5, 6.0)
+    if meta is None:
+        meta = np.full((len(df), rm.N_META), np.nan)
+    lab = np.maximum(label, 0)
+    has_star = (((label >= 0) & (label < CLASSES.index('star')) & (lab % 2 == 1))
+                | (label == CLASSES.index('in_star_halo')))
+    has_gal = (label >= 0) & np.isin(lab // 2, [0, 2])        # interacting, galaxy_blend
+    for pre, cols, keep in (('s', (0, 1, 2), has_star), ('g', (3, 4, 5), has_gal)):
+        df[pre + 'x'] = np.where(keep, meta[:, cols[0]], np.nan)
+        df[pre + 'y'] = np.where(keep, meta[:, cols[1]], np.nan)
+        # Circles drawn well outside the source, so bright stars' rings do not hide them.
+        df[pre + 'r'] = np.fmax(meta[:, cols[2]] * 1.5, 6.0)
     tasks = []
     for G, name in enumerate(CLASSES):
         part = df[df['label'] == G]
@@ -488,22 +547,22 @@ def plot_class_summary(F, label, path):
 
 
 def plot_disturbance(score, label, path):
-    """Distribution of the disturbance score of the non-star classes, with the
-    fixed threshold."""
-    sel = (label >= 0) & (label != CLASSES.index('star_blend')) & np.isfinite(score)
+    """Distribution of the disturbance score (measured with stars removed),
+    with the fixed threshold."""
+    sel = (label >= 0) & np.isfinite(score)
     if not sel.any():
         return
     fig, ax = plt.subplots(figsize=(8, 5))
     x = score[sel]
     bins = np.linspace(min(np.percentile(x, 0.5), 0), max(np.percentile(x, 99.5), 2 * DISTURB_SHAPE), 120)
     ax.hist(x, bins=bins, color='grey', alpha=0.8)
-    dist = np.isin(label[sel], [CLASSES.index('interacting'), CLASSES.index('interacting_single')])
+    dist = label[sel] // 2 <= 1                       # interacting, interacting_single (+ star)
     ax.hist(x[dist], bins=bins, color='C3', alpha=0.8, label=f'disturbed ({100 * dist.mean():.1f}%)')
     ax.axvline(DISTURB_SHAPE, color='r', ls='--',
                label=f'threshold {DISTURB_SHAPE} (with >= {DISTURB_NSIGMA:g}x the twins\' spread '
                      f'and tidal flux >= {DISTURB_TIDAL})')
     ax.set_xlabel('disturbance score: shape asymmetry minus that of the noise twin')
-    ax.set_ylabel('galaxies (no star companion)')
+    ax.set_ylabel('galaxies')
     ax.legend()
     fig.tight_layout()
     fig.savefig(path, dpi=100)
@@ -540,6 +599,12 @@ def plot_psf_check(psf, fwhm, diag, band_names, path):
 # --------------------------------------------------------------------------
 # Driver
 # --------------------------------------------------------------------------
+# Settings that decide the measurements: if these and MEASURE_VERSION are
+# unchanged, a rerun reuses the saved features.
+MEASURE_KEYS = ('refine_clusters', 'source', 'n_marked', 'object_ids_sha256', 'vis_index', 'red_index',
+                'constants', 'path_data_dir', 'psf_path')
+
+
 def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threads, catalog_path,
                id_col, available_bands, rgb_band_indices, mono_band_index, psf_path=None,
                montage_max_workers=24):
@@ -556,13 +621,14 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
           f"(run made in mode '{source}')")
 
     settings = {
-        'version': VERSION, 'refine_clusters': sorted(int(c) for c in refine_clusters),
+        'version': VERSION, 'measure_version': MEASURE_VERSION, 'refine_clusters': sorted(int(c) for c in refine_clusters),
         'vis_index': vis_i, 'red_index': red_i, 'constants': _constants(),
-        'disturb_shape': DISTURB_SHAPE, 'disturb_nsigma': DISTURB_NSIGMA, 'disturb_tidal': DISTURB_TIDAL, 'path_data_dir': os.path.abspath(path_data_dir),
+        'disturb_shape': DISTURB_SHAPE, 'disturb_nsigma': DISTURB_NSIGMA, 'disturb_tidal': DISTURB_TIDAL, 'halo_reach': HALO_REACH, 'path_data_dir': os.path.abspath(path_data_dir),
         'psf_path': os.path.abspath(psf_path) if psf_path else None,
         'source': source, 'n_marked': n, 'object_ids_sha256': _sha(table['object_id']),
     }
     out_path = os.path.join(path_model_dir, f'final_morph_clust{run_number}_refined.npz')
+    reuse = None
     if os.path.exists(out_path):
         try:
             with np.load(out_path, allow_pickle=True) as d:
@@ -572,65 +638,92 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
         if old == settings:
             print(f"model {run_number}: refined catalogue is up to date ({out_path}); nothing to do.")
             return out_path
+        # Same galaxies, data, PSF and measurement code: reuse the saved
+        # measurements and only redo the classes (e.g. after a change of the
+        # class rules), instead of measuring every cutout again.
+        if old is not None:
+            old_mv = old.get('measure_version', old.get('version'))
+            if old_mv == MEASURE_VERSION and all(old.get(key) == settings[key] for key in MEASURE_KEYS):
+                with np.load(out_path, allow_pickle=True) as d:
+                    if list(d['feature_names'].astype(str)) == list(rm.FEATURE_NAMES) and \
+                            np.array_equal(d['object_id'], table['object_id'].to_numpy()):
+                        reuse = (d['features'].astype(np.float64), d['refined_label'] >= 0,
+                                 d['companion_circles'] if 'companion_circles' in d.files else None)
+                if reuse is not None:
+                    print(f"model {run_number}: the measurements in {out_path} are still valid; "
+                          "only the classes, plots and montages are redone.")
+                    if reuse[2] is None:
+                        print(f"model {run_number}: (that catalogue has no companion positions; the "
+                              "montages are drawn without circles)")
 
-    work_dir = os.path.join(path_model_dir, f'_refine_work_{run_number}')
-    marker = os.path.join(work_dir, 'WORK_SETTINGS.json')
-    work_settings = {k: settings[k] for k in ('version', 'source', 'n_marked', 'object_ids_sha256',
-                                              'vis_index', 'red_index', 'constants', 'path_data_dir',
-                                              'psf_path')}
-    if os.path.exists(marker):
-        with open(marker) as f:
-            if json.load(f) != work_settings:
-                print(f"model {run_number}: settings changed; discarding old refinement work.")
-                shutil.rmtree(work_dir)
-    os.makedirs(work_dir, exist_ok=True)
-    with open(marker, 'w') as f:
-        json.dump(work_settings, f, indent=2)
+    if reuse is None:
+        work_dir = os.path.join(path_model_dir, f'_refine_work_{run_number}')
+        marker = os.path.join(work_dir, 'WORK_SETTINGS.json')
+        work_settings = {k: settings[k] for k in ('measure_version', 'source', 'n_marked', 'object_ids_sha256',
+                                                  'vis_index', 'red_index', 'constants', 'path_data_dir',
+                                                  'psf_path')}
+        if os.path.exists(marker):
+            with open(marker) as f:
+                if json.load(f) != work_settings:
+                    print(f"model {run_number}: settings changed; discarding old refinement work.")
+                    shutil.rmtree(work_dir)
+        os.makedirs(work_dir, exist_ok=True)
+        with open(marker, 'w') as f:
+            json.dump(work_settings, f, indent=2)
 
-    # ---- PSF: the user's file, else built from the sample, else the default ----
-    work_psf = os.path.join(work_dir, 'psf.npz')
-    if psf_path:
-        psf, fwhm = load_psf(psf_path, available_bands)
-        psf_source = os.path.abspath(psf_path)
-        print(f"model {run_number}: PSF read from {psf_path}; FWHM per band [px]: {np.round(fwhm, 2).tolist()}")
-    elif os.path.exists(work_psf):
-        with np.load(work_psf, allow_pickle=True) as d:
-            psf, fwhm, psf_source = d['psf'], d['fwhm'], str(d['source'])
-    else:
-        why = None
-        try:
-            psf, fwhm, diag = build_psf(table, np.arange(n), path_data_dir, vis_i, red_i, len(available_bands),
-                                        threads, PSF_SEED)
-            if diag['n_used'] < PSF_MIN_STARS:
-                why = f"only {diag['n_used']} usable PSF stars (< {PSF_MIN_STARS})"
-            else:
-                psf_source = 'built from the sample'
-                plot_psf_check(psf, fwhm, diag, available_bands,
-                               os.path.join(path_model_dir, f'refined_psf_check_model_{run_number}.png'))
-        except RuntimeError as e:
-            why = str(e)
-        if why is not None:
+        # ---- PSF: the user's file, else built from the sample, else the default ----
+        work_psf = os.path.join(work_dir, 'psf.npz')
+        if psf_path:
+            psf, fwhm = load_psf(psf_path, available_bands)
+            psf_source = os.path.abspath(psf_path)
+            print(f"model {run_number}: PSF read from {psf_path}; FWHM per band [px]: {np.round(fwhm, 2).tolist()}")
+        elif os.path.exists(work_psf):
+            with np.load(work_psf, allow_pickle=True) as d:
+                psf, fwhm, psf_source = d['psf'], d['fwhm'], str(d['source'])
+        else:
+            why = None
             try:
-                psf, fwhm = load_psf(DEFAULT_PSF, available_bands)
-            except (ValueError, OSError) as e:
-                raise RuntimeError(f"No PSF could be built from the sample ({why}), and the default Euclid "
-                                   f"PSF cannot be used for these bands ({e}). Give a PSF file as "
-                                   "refine_psf_path.") from None
-            psf_source = 'default Euclid DR1 PSF ' + DEFAULT_PSF
-            print(f"model {run_number}: WARNING: no PSF from the sample ({why}); using the default Euclid "
-                  f"DR1 PSF shipped with the code ({DEFAULT_PSF}), valid for Euclid MER cutouts at "
-                  f"0.1 arcsec/px. For other data set refine_psf_path to your own PSF (FITS).")
-        np.savez(work_psf, psf=psf, fwhm=fwhm, source=psf_source)
-    np.savez(os.path.join(path_model_dir, f'refined_psf_model_{run_number}.npz'), psf=psf, fwhm=fwhm,
-             bands=np.array(available_bands), source=psf_source)
+                psf, fwhm, diag = build_psf(table, np.arange(n), path_data_dir, vis_i, red_i, len(available_bands),
+                                            threads, PSF_SEED)
+                if diag['n_used'] < PSF_MIN_STARS:
+                    why = f"only {diag['n_used']} usable PSF stars (< {PSF_MIN_STARS})"
+                else:
+                    psf_source = 'built from the sample'
+                    plot_psf_check(psf, fwhm, diag, available_bands,
+                                   os.path.join(path_model_dir, f'refined_psf_check_model_{run_number}.png'))
+            except RuntimeError as e:
+                why = str(e)
+            if why is not None:
+                try:
+                    psf, fwhm = load_psf(DEFAULT_PSF, available_bands)
+                except (ValueError, OSError) as e:
+                    raise RuntimeError(f"No PSF could be built from the sample ({why}), and the default Euclid "
+                                       f"PSF cannot be used for these bands ({e}). Give a PSF file as "
+                                       "refine_psf_path.") from None
+                psf_source = 'default Euclid DR1 PSF ' + DEFAULT_PSF
+                print(f"model {run_number}: WARNING: no PSF from the sample ({why}); using the default Euclid "
+                      f"DR1 PSF shipped with the code ({DEFAULT_PSF}), valid for Euclid MER cutouts at "
+                      f"0.1 arcsec/px. For other data set refine_psf_path to your own PSF (FITS).")
+            np.savez(work_psf, psf=psf, fwhm=fwhm, source=psf_source)
+        np.savez(os.path.join(path_model_dir, f'refined_psf_model_{run_number}.npz'), psf=psf, fwhm=fwhm,
+                 bands=np.array(available_bands), source=psf_source)
 
-    # ---- measurements and classes ----
-    F, META, measured = measure_all(table, work_dir, path_data_dir, vis_i, red_i, psf, fwhm, threads)
-    print(f"model {run_number}: measured {int(measured.sum())} of {n} galaxies")
-    label, rclass, score = classify(F, measured)
+        # ---- measurements ----
+        F, META, measured = measure_all(table, work_dir, path_data_dir, vis_i, red_i, psf, fwhm, threads)
+        print(f"model {run_number}: measured {int(measured.sum())} of {n} galaxies")
+    else:
+        work_dir = None
+        F, measured, META = reuse
+
+
+
+    # ---- classes ----
+    label, rclass, score, has_star = classify(F, measured)
     for c in CLASSES + ('unmeasured',):
         k = int((rclass == c).sum())
         print(f"model {run_number}: {c}: {k} galaxies ({100 * k / max(n, 1):.1f}%)")
+    print(f"model {run_number}: with a star blended in: {int(has_star.sum())} galaxies "
+          f"({100 * has_star.sum() / max(n, 1):.1f}%)")
 
     # ---- viewing aids ----
     plot_class_summary(F, label, os.path.join(path_model_dir, f'refined_class_summary_model_{run_number}.png'))
@@ -640,9 +733,11 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
 
     # ---- the data product ----
     arrays = {'object_id': table['object_id'].to_numpy(), 'orig_label': table['orig_label'].to_numpy(np.int32),
-              'refined_label': label, 'refined_class': rclass,
+              'refined_label': label, 'refined_class': rclass, 'has_star': has_star,
               'disturbance_score': score.astype(np.float32), 'features': F.astype(np.float32),
               'feature_names': np.array(rm.FEATURE_NAMES)}
+    if META is not None:
+        arrays['companion_circles'] = np.asarray(META, np.float32)
     reserved = set(arrays) | {'refine_settings'}
     cat = gather_catalogue_columns(cat_files, table['catalog_file'].to_numpy(), table['catalog_row'].to_numpy())
     for name, values in cat.items():
@@ -655,6 +750,7 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
     os.replace(out_path[:-4] + '.tmp.npz', out_path)
     print(f"model {run_number}: refined catalogue written: {out_path}")
 
-    shutil.rmtree(work_dir, ignore_errors=True)
+    if work_dir is not None:
+        shutil.rmtree(work_dir, ignore_errors=True)
     gc.collect()
     return out_path

@@ -59,7 +59,7 @@ import pandas as pd
 from scipy import ndimage
 from scipy.optimize import minimize
 from skimage.segmentation import watershed
-from photutils.segmentation import detect_sources, deblend_sources
+from photutils.segmentation import detect_sources, deblend_sources, SegmentationImage
 
 # ---- tunable constants (all in pixels or units of the noise sigma) ----
 SMOOTH = 1.5              # Gaussian sigma (px) applied to VIS before detection
@@ -68,17 +68,25 @@ DET_NSIGMA = 5.0          # detection threshold, in units of the noise of the SM
                           # extended companions (dwarfs, distant galaxies) are found
 DET_NPIX = 5              # minimum source area
 DEBLEND_NLEVELS = 32
+SAT_DEBLEND_CONTRAST = 0.001  # a segment holding a saturated star (or a peak above SAT_DEBLEND_SNR,
+SAT_DEBLEND_SNR = 5000.0      # e.g. a star cut by the cutout edge): its flux dwarfs any galaxy in it
 DEBLEND_CONTRAST = 0.03   # smaller = split more aggressively (0.005 cuts spiral arms into pieces)
 FRAG_MIN_NPIX = 15        # smaller components (about one PSF area), or ones whose integrated
 FRAG_MIN_SNR = 10.0       # S/N (flux / (sigma sqrt(npix))) is below this, are edge-noise fragments
 CLUMP_FLUX_FRAC = 0.05    # companions inside the target's r80 below this flux fraction are clumps
 TRAIL_Q_MAX = 0.1         # satellite / cosmic-ray trails: companions thinner than this axis ratio
+TRAIL_THIN = 4            # trails inside the mask: pieces that vanish under an opening of this radius (px) ...
+TRAIL_LINE_Q = 0.12       # ... straight (pixel axis ratio below this), uniformly bright, at least
+                          # TRAIL_MIN_LEN long and not pointing at a bright star (a spike) are
+                          # extended along their line across the cutout
 TRAIL_MIN_LEN = 30        # and at least this long (px, ~15 VIS FWHM) are removed as artefacts (trails measured:
                           # q 0.03-0.06, 100-300 px; thin edge-on galaxies q >= 0.19)
 SADDLE_MIN_CONTRAST = 0.5 # neighbouring components whose fainter peak rises less than this fraction
                           # above the saddle between them are one object (arm, knot, disc piece);
                           # measured: pieces of one galaxy 0.04-0.49, real companions 0.55-0.99
 BUMP_MIN_SNR = 10.0       # ... unless the fainter one is a compact bump (a star or nucleus on top of
+BRIGHT_PEAK_RATIO = 30.0  # ... nor is a source with its own peak next to a neighbour this many times
+                          # brighter or saturated (a galaxy seen through a bright star's halo or spike)
 BUMP_MAX_AREA = 30        # the galaxy): >= this many sigma above the saddle, with a half-maximum
                           # area (above the saddle) of at most this many pixels
 MAX_STAR_TESTS = 6        # star test on the N brightest companions
@@ -95,8 +103,23 @@ STAR_NFLAT_BRIGHT = 3
 STAR_BRIGHT_RATIO = 2.0   # bright point source: >= this x the target's flux, peak >= SAT_MIN_SNR,
 STAR_BRIGHT_SIZE = 1.15   # size_ratio below this and core_conc >= STAR_BRIGHT_CORE (any ring index:
 STAR_BRIGHT_CORE = 0.6    # a bright star's wide NIR wings push it far above a faint star's)
+SAT_FLAT_SNR = 1000.0     # a flat core counts as saturation only above this peak (or if blanked)
 SAT_MIN_SNR = 100         # ... counted only for peaks this far above the noise (saturation needs a bright source)
 RING_MIN_SNR = 10.0       # ring_index only for companions with peak >= this * sigma
+# Bright stars. Saturated cores are blanked (0) in the cutouts: a hole inside the
+# mask whose rim is this bright is a saturated core and is filled with the rim's
+# maximum (a flat top), so the star is found and passes the flat-core test.
+SAT_RING_NSIGMA = 50.0
+TARGET_STAR_SNR = 1000.0         # the target itself is a star: a saturated core this bright ...
+TARGET_STAR_SNR_UNSAT = 20000.0  # ... or an unresolved point source this bright (compact dwarfs and
+                                 # high-z galaxies reach a few thousand)
+HALO_SNR = 100.0          # stars at least this bright (peak / sigma) get their halo and spikes masked
+HALO_LEVEL = 2.0          # halo radius: where the 20th percentile of the light around the star drops below this (sigma)
+SPIKE_SNR = 1000.0        # spikes are searched around stars at least this bright
+SPIKE_CONTRAST = 0.25     # a spike: angle bin brighter than its neighbourhood by this (in log10(1 + I/sigma))
+SPIKE_HALF_WIDTH = 2.5    # spike mask half-width (px), growing by 3% of the distance from the star
+FRAG_PEAK_TOL = 3.0       # a companion touching a bright star whose peak is within this (px) of its
+                          # point nearest the star is a piece of the star's halo or spike
 TIDAL_SMOOTH = 2.0        # Gaussian smoothing of the residual for tidal structures
 TIDAL_NSIGMA = 3.0
 TIDAL_MIN_AREA = 20       # px, and at least TIDAL_MIN_FRAC of the target area
@@ -107,6 +130,9 @@ SHAPE_LEVEL = 0.7         # ... at this many sigma: 1-px noise tendrils of the 1
                           # it (~0.4 sigma after smoothing), tails >= 2 px wide at >= 1 sigma stay
 TWIN_N = 5                # noise twins per galaxy (see noise_twin): their mean is subtracted,
                           # their spread is the uncertainty (x_A_shape_err)
+SHAPE_CENTRE_SEARCH = 8   # shape asymmetry: its own centre, searched +/- this many half-pixel steps
+                          # around the outline's centroid (an outer disc slightly off-centre from
+                          # the nucleus is not a disturbance; a tail or plume is)
 CENTRE_SEARCH = 4         # asymmetry centre search: +/- this many half-pixel steps
 
 # Names of the measurement vector, in order. The prefix says which block a
@@ -126,6 +152,19 @@ FEATURE_NAMES = (
     # mask edge alone would give): the disturbance measurements.
     'x_A', 'x_A_outer', 'x_A_shape', 'x_tidal_area', 'x_tidal_flux',
     't_tidal_reach', 'x_A_shape_err',
+    # The same disturbance measurements for the pair's galaxy companion (an
+    # interaction may show on either galaxy, e.g. a bridge in the companion's
+    # segment), against its own noise twin.
+    'c_x_A_shape', 'c_x_A_shape_err', 'c_x_tidal_flux',
+    # Bright stars: saturated cores filled, target itself a star, fraction of
+    # the target's pixels given to a star's halo or spikes.
+    'n_sat_cores', 'f_target_star', 'f_star_masked',
+    # How far the visible halo of a spiked star (peak >= SPIKE_SNR, halo
+    # larger than the target; the halo ends where less than half of the ring
+    # around the star is above the 1-sigma mask) reaches towards the target,
+    # in units of the target's r50: >= 0 means the halo reaches the target's
+    # half-light ellipse. NaN: no such star.
+    'star_halo_reach',
 )
 N_FEATURES = len(FEATURE_NAMES)
 FI = {n: i for i, n in enumerate(FEATURE_NAMES)}
@@ -346,7 +385,7 @@ def _saddles(sm, labels):
     return out
 
 
-def _merge_low_contrast(sm, labels, t, sigma):
+def _merge_low_contrast(sm, labels, t, sigma, sat=None):
     """Merge touching components separated only by a shallow saddle.
 
     For each touching pair the contrast is (fainter peak - saddle) / fainter
@@ -358,9 +397,12 @@ def _merge_low_contrast(sm, labels, t, sigma):
 
     A compact, significant bump is never merged: a star or a nucleus seen on
     top of a bright galaxy has a high saddle (the galaxy's light) and so a low
-    contrast, but unlike an arm piece it is PSF-sized."""
+    contrast, but unlike an arm piece it is PSF-sized. Nor is a source with
+    its own significant peak next to a saturated or BRIGHT_PEAK_RATIO times
+    brighter neighbour: a galaxy seen through a bright star's halo or spike."""
     ids = [int(k) for k in np.unique(labels[labels > 0])]
     peak = {k: float(sm[labels == k].max()) for k in ids}
+    has_sat = {k: bool(sat is not None and sat[labels == k].any()) for k in ids}
     keep_pairs = set()
     while True:
         best = None
@@ -372,6 +414,11 @@ def _merge_low_contrast(sm, labels, t, sigma):
             if c >= SADDLE_MIN_CONTRAST:
                 continue
             faint = a if peak[a] <= peak[b] else b
+            bright_ = b if faint == a else a
+            if f - s >= BUMP_MIN_SNR * sigma and not has_sat[faint] and \
+                    (has_sat[bright_] or peak[bright_] >= BRIGHT_PEAK_RATIO * f):
+                keep_pairs.add((a, b))
+                continue
             if faint != t and f - s >= BUMP_MIN_SNR * sigma:
                 own = labels == faint
                 if np.count_nonzero(own & (sm >= s + 0.5 * (f - s))) <= BUMP_MAX_AREA:
@@ -387,6 +434,7 @@ def _merge_low_contrast(sm, labels, t, sigma):
             keep, drop = drop, keep
         labels[labels == drop] = keep
         peak[keep] = max(peak[keep], peak.pop(drop))
+        has_sat[keep] = has_sat[keep] or has_sat.pop(drop)
 
 
 def _remove_trails(vis, labels, t, yy, xx):
@@ -408,7 +456,58 @@ def _remove_trails(vis, labels, t, yy, xx):
     return n
 
 
-def find_components(vis, mask_c, sigma, trails=None):
+def trail_lines(vis, mask_c, sigma):
+    """Satellite and cosmic-ray trails that touch or cross sources (and so
+    are not separate thin components). Thin structures are what an opening
+    of radius TRAIL_THIN removes from the mask; a piece that is long (>=
+    TRAIL_MIN_LEN px), straight (pixel axis ratio < TRAIL_LINE_Q, scatter
+    across <= 2 px) and evenly bright along its length (a galaxy peaks in the
+    middle) is a trail, unless its line passes a very bright peak (a star's
+    diffraction spike). Returns a map of the pixels along each trail's line,
+    across the whole cutout, and the number of trails."""
+    H, W = vis.shape
+    disk = np.hypot(*np.mgrid[-TRAIL_THIN:TRAIL_THIN + 1, -TRAIL_THIN:TRAIL_THIN + 1]) <= TRAIL_THIN
+    thin = mask_c & ~ndimage.binary_opening(mask_c, structure=disk)
+    lab, n = ndimage.label(thin, structure=np.ones((3, 3)))
+    line = np.zeros(vis.shape, bool)
+    if n == 0:
+        return line, 0
+    yy, xx = np.indices(vis.shape)
+    bright = np.argwhere(vis >= SPIKE_SNR * sigma)
+    n_tr = 0
+    for j, sl in enumerate(ndimage.find_objects(lab), start=1):
+        if max(sl[0].stop - sl[0].start, sl[1].stop - sl[1].start) < TRAIL_MIN_LEN:
+            continue
+        Y, X = np.nonzero(lab[sl] == j)
+        Y = Y + sl[0].start; X = X + sl[1].start
+        if len(Y) < 20:
+            continue
+        cy, cx = Y.mean(), X.mean()
+        ev, evec = np.linalg.eigh(np.cov(np.vstack([Y - cy, X - cx])))
+        if ev[1] <= 0 or np.sqrt(max(ev[0], 0) / ev[1]) >= TRAIL_LINE_Q:
+            continue
+        uy, ux = evec[:, 1]
+        along = (Y - cy) * uy + (X - cx) * ux
+        perp = -(Y - cy) * ux + (X - cx) * uy
+        if along.max() - along.min() < TRAIL_MIN_LEN or perp.std() > 2.0:
+            continue
+        # Evenly bright: most 5-px stretches hold at least 30% of the brightest one's light.
+        v = vis[Y, X]
+        b = ((along - along.min()) // 5).astype(int)
+        med = np.array([np.median(v[b == q]) for q in np.unique(b)])
+        if med.max() <= 0 or np.mean(med >= 0.3 * med.max()) < 0.6:
+            continue
+        if len(bright):
+            pb = np.abs(-(bright[:, 0] - cy) * ux + (bright[:, 1] - cx) * uy)
+            if (pb <= 3).any():
+                continue
+        half_w = np.percentile(np.abs(perp), 95) + 1.5
+        line |= np.abs(-(yy - cy) * ux + (xx - cx) * uy) <= half_w
+        n_tr += 1
+    return line & mask_c, n_tr
+
+
+def find_components(vis, mask_c, sigma, trails=None, sat=None):
     """Split the masked VIS image into components.
 
     Returns (labels, comps, target_label): labels is an int map (0 = outside
@@ -429,6 +528,23 @@ def find_components(vis, mask_c, sigma, trails=None):
         except Exception:
             pass                                    # keep the undeblended segmentation
         markers = seg.data.astype(np.int32)
+        # A saturated star holds so much flux that a galaxy in the same segment
+        # falls below the deblending contrast: split such segments again much
+        # more finely (halo and spike pieces are merged back later).
+        huge = vis >= SAT_DEBLEND_SNR * sigma
+        if sat is not None:
+            huge |= sat
+        if huge.any():
+            for L in np.unique(markers[huge & (markers > 0)]):
+                one = markers == L
+                try:
+                    sub = deblend_sources(sm, SegmentationImage(one.astype(np.int32)), npixels=DET_NPIX,
+                                          nlevels=DEBLEND_NLEVELS, contrast=SAT_DEBLEND_CONTRAST,
+                                          progress_bar=False)
+                except Exception:
+                    continue
+                if sub.nlabels > 1:
+                    markers[one] = np.where(sub.data[one] > 0, sub.data[one] + markers.max(), L)
         labels = watershed(-sm, markers=markers, mask=mask_c).astype(np.int32)
     # Target: label at the centre, else the most common label in the central 5x5 box.
     cy0, cx0 = H // 2, W // 2
@@ -449,7 +565,7 @@ def find_components(vis, mask_c, sigma, trails=None):
     # again after the edge fragments are merged (deblending can cut a trail
     # into pieces too short to be recognised on their own).
     n_trail = _remove_trails(vis, labels, t, yy, xx)
-    labels = _merge_low_contrast(sm, labels, int(t), sigma)
+    labels = _merge_low_contrast(sm, labels, int(t), sigma, sat)
 
     comps = {}
     for k in np.unique(labels[labels > 0]):
@@ -572,7 +688,8 @@ def is_star_like(st):
     """Provisional per-companion star decision (used to pick the pair companion
     and to subtract stars before the interaction measurements).
 
-    A flat (saturated) core of >= STAR_NFLAT_MIN pixels (>= STAR_NFLAT_BRIGHT
+    A flat (saturated) core, counted only when the companion can saturate
+    (peak >= SAT_FLAT_SNR or blanked pixels in it), of >= STAR_NFLAT_MIN pixels (>= STAR_NFLAT_BRIGHT
     if the companion is >= STAR_BRIGHT_RATIO x brighter than the target); or a
     bright point source (>= STAR_BRIGHT_RATIO x the target's flux, peak >=
     SAT_MIN_SNR sigma, size_ratio < STAR_BRIGHT_SIZE, core_conc >=
@@ -583,7 +700,11 @@ def is_star_like(st):
     Faint point-like companions whose ring index cannot be measured are not
     called stars: they cannot be told apart from unresolved star-forming knots."""
     bright = np.isfinite(st.get('flux_ratio', np.nan)) and st['flux_ratio'] >= STAR_BRIGHT_RATIO
-    if np.isfinite(st['n_flat']) and st['n_flat'] >= (STAR_NFLAT_BRIGHT if bright else STAR_NFLAT_MIN):
+    # A flat core means saturation only when the source is bright enough to
+    # saturate (or its core was blanked as saturated): the broad cores of
+    # galaxies also have a few pixels within 2% of their peak.
+    saturated = st.get('snr', 0) >= SAT_FLAT_SNR or st.get('n_sat_px', 0) > 0
+    if saturated and np.isfinite(st['n_flat']) and st['n_flat'] >= (STAR_NFLAT_BRIGHT if bright else STAR_NFLAT_MIN):
         return True
     if (bright and st.get('snr', 0) >= SAT_MIN_SNR and np.isfinite(st['size_ratio'])
             and st['size_ratio'] < STAR_BRIGHT_SIZE and np.isfinite(st['core_conc'])
@@ -649,8 +770,8 @@ def asymmetry(img, labels, own, sigma, rot, c2y0, c2x0, r_ell=None, r50=None):
     # Shape asymmetry on the outline of the component's light, smoothed, so the
     # one-pixel tendrils that noise grows on the 1-sigma mask edge do not count
     # (structures >= 2 px wide, about the VIS FWHM, at >= 1 sigma survive).
-    B = (ndimage.gaussian_filter(np.where(own_m, img, 0.0), SHAPE_SMOOTH) > SHAPE_LEVEL * sigma).astype(float)
-    out['A_shape'] = float(np.abs(B[valid] - B[ry, rx][valid]).sum() / (2 * max(B[valid].sum(), 1)))
+    B = ndimage.gaussian_filter(np.where(own_m, img, 0.0), SHAPE_SMOOTH) > SHAPE_LEVEL * sigma
+    out['A_shape'] = shape_asymmetry(B, labels, own)
     if r_ell is not None:
         outer = valid & (r_ell > r50)
         den = np.abs(img[outer]).sum()
@@ -663,6 +784,54 @@ def asymmetry(img, labels, own, sigma, rot, c2y0, c2x0, r_ell=None, r50=None):
     R[valid] = Ip - Iq
     out['R'] = R
     return out
+
+
+def shape_asymmetry(B, labels, own, return_centre=False):
+    """Shape asymmetry of the outline B (bool image) about its own best centre.
+
+    The light-asymmetry centre sits on the nucleus; when the outer disc is
+    slightly off-centre from it (common in normal spirals), the whole outline
+    would count as asymmetric (a crescent on each side). So the centre is
+    searched on a half-pixel grid within +/- SHAPE_CENTRE_SEARCH half-pixels
+    of the outline's centroid, keeping the smallest value: a tail, plume or
+    bridge cannot be rotated away. Pixels of other components (and their
+    partners) are left out, as for the light asymmetry. Works on a crop
+    around the outline."""
+    if not B.any():
+        return (np.nan, np.nan, np.nan) if return_centre else np.nan
+    H, W = B.shape
+    Y, X = np.nonzero(B)
+    c2y0, c2x0 = int(round(2 * Y.mean())), int(round(2 * X.mean()))
+    m = SHAPE_CENTRE_SEARCH // 2 + 2
+    hy = int(np.abs(Y - c2y0 / 2).max()) + m
+    hx = int(np.abs(X - c2x0 / 2).max()) + m
+    y0, y1 = c2y0 // 2 - hy, c2y0 // 2 + hy + 1
+    x0, x1 = c2x0 // 2 - hx, c2x0 // 2 + hx + 1
+    # Crop (outside the image: label -1, invalid).
+    Bc = np.zeros((y1 - y0, x1 - x0), bool)
+    Lc = np.full((y1 - y0, x1 - x0), -1, np.int64)
+    sy0, sy1, sx0, sx1 = max(y0, 0), min(y1, H), max(x0, 0), min(x1, W)
+    Bc[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = B[sy0:sy1, sx0:sx1]
+    Lc[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = labels[sy0:sy1, sx0:sx1]
+    ok = (Lc == own) | (Lc == 0)
+    is_own = Lc == own
+    yy, xx = np.indices(Bc.shape)
+    def at(c2y, c2x):
+        ry, rx = c2y - 2 * y0 - yy, c2x - 2 * x0 - xx
+        inside = (ry >= 0) & (ry < Bc.shape[0]) & (rx >= 0) & (rx < Bc.shape[1])
+        ryc, rxc = np.clip(ry, 0, Bc.shape[0] - 1), np.clip(rx, 0, Bc.shape[1] - 1)
+        v = inside & ok & ok[ryc, rxc] & (is_own | is_own[ryc, rxc])
+        nb = np.count_nonzero(Bc & v)
+        return np.count_nonzero((Bc != Bc[ryc, rxc]) & v) / (2 * nb) if nb >= 10 else np.inf
+    # Coarse grid (whole pixels), then the half-pixel neighbours of the best.
+    S_ = SHAPE_CENTRE_SEARCH
+    best = min((at(c2y, c2x), c2y, c2x) for c2y in range(c2y0 - S_, c2y0 + S_ + 1, 2)
+               for c2x in range(c2x0 - S_, c2x0 + S_ + 1, 2))
+    _, by, bx = best
+    best = min([best] + [(at(by + dy, bx + dx), by + dy, bx + dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+                         if dy or dx])
+    a = float(best[0]) if np.isfinite(best[0]) else np.nan
+    return (a, best[1] / 2.0, best[2] / 2.0) if return_centre else a
 
 
 def _pair_values(img, in_mask, sel, ry, rx, sigma):
@@ -841,6 +1010,164 @@ def bridge_ratio(img, labels, T, C, t, k, sigma):
 # --------------------------------------------------------------------------
 # One galaxy
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# Bright stars: saturated cores, halo fragments, halo and spikes
+# --------------------------------------------------------------------------
+def fill_saturated(imgs, vis_i, mask_c, sigma):
+    """Fill saturated star cores in place. In the cutouts they are blanked to 0
+    inside the mask; a hole whose 2-px rim has a median above SAT_RING_NSIGMA
+    sigma is one (noise gaps inside a galaxy have rims near 1 sigma). Every
+    band's blanked pixels there get that band's rim maximum: a flat top.
+    Returns a map of the filled pixels."""
+    vis = imgs[vis_i]
+    filled = np.zeros(vis.shape, bool)
+    hole = mask_c & (vis <= 0)
+    lab, n = ndimage.label(hole, structure=np.ones((3, 3)))
+    if n == 0:
+        return filled
+    H, W = vis.shape
+    for j, sl in enumerate(ndimage.find_objects(lab), start=1):
+        y0, y1 = max(sl[0].start - 3, 0), min(sl[0].stop + 3, H)
+        x0, x1 = max(sl[1].start - 3, 0), min(sl[1].stop + 3, W)
+        h = lab[y0:y1, x0:x1] == j
+        ring = ndimage.binary_dilation(h, iterations=2) & ~h & (vis[y0:y1, x0:x1] > 0)
+        if ring.sum() < 4 or np.median(vis[y0:y1, x0:x1][ring]) < SAT_RING_NSIGMA * sigma:
+            continue
+        for b in range(imgs.shape[0]):
+            sub = imgs[b, y0:y1, x0:x1]
+            rv = sub[ring]
+            sub[h & (sub <= 0)] = rv.max() if rv.size else 0.0
+        filled[y0:y1, x0:x1] |= h
+    return filled
+
+
+def _remeasure(vis, labels, comps, yy, xx):
+    """Update the components' moments after pixels moved between them; drop
+    components left without pixels."""
+    for k in list(comps):
+        sel = labels == k
+        if not sel.any():
+            del comps[k]
+            continue
+        F, cy, cx, q, pa = _moments(vis, sel, yy, xx)
+        if F <= 0:
+            continue
+        r = _ell_radius(yy, xx, cy, cx, q, pa)
+        r50, r80 = _growth_radii(vis, sel, r)
+        comps[k].update(F=F, cy=cy, cx=cx, q=q, pa=pa, r50=r50, r80=r80, npix=int(sel.sum()))
+
+
+def merge_star_fragments(labels, comps, t, star, yy, xx):
+    """Pieces of a bright star's halo or spikes that deblending split off look
+    like galaxy companions. A companion touching star ``star`` whose
+    brightest (smoothed) point is within FRAG_PEAK_TOL px of its point nearest
+    the star (its light rises towards the star: no peak of its own) joins the
+    star. Repeated until nothing changes. Returns the merged labels."""
+    S = comps[star]
+    merged = []
+    changed = True
+    while changed:
+        changed = False
+        near = ndimage.binary_dilation(labels == star, iterations=2)
+        for k in [k for k in comps if k not in (t, star)]:
+            sel = labels == k
+            if not (sel & near).any():
+                continue
+            c = comps[k]
+            d = np.hypot(yy[sel] - S['py'], xx[sel] - S['px'])
+            if np.hypot(c['py'] - S['py'], c['px'] - S['px']) <= d.min() + FRAG_PEAK_TOL:
+                labels[sel] = star
+                merged.append(k)
+                del comps[k]
+                changed = True
+    return merged
+
+
+def halo_radius(vis, cy, cx, sigma, r_max, pct=20, level=HALO_LEVEL, keep=None):
+    """Radius (px) where the star's halo meets the noise: the 20th percentile
+    of the light at that radius (pixels outside the mask count as 0) drops
+    below HALO_LEVEL sigma. A low percentile follows the star, not a galaxy
+    that covers only some angles. At most r_max. ``pct``/``level`` change
+    the percentile and level (sigma); ``keep`` (bool image) limits the
+    pixels used."""
+    H, W = vis.shape
+    r_max = int(max(r_max, 2))
+    y0, y1, x0, x1 = max(cy - r_max, 0), min(cy + r_max + 1, H), max(cx - r_max, 0), min(cx + r_max + 1, W)
+    sub = vis[y0:y1, x0:x1]
+    yy, xx = np.indices(sub.shape)
+    r = np.hypot(yy + y0 - cy, xx + x0 - cx).astype(int).ravel()
+    v = sub.ravel()
+    if keep is not None:
+        kk = keep[y0:y1, x0:x1].ravel()
+        r, v = r[kk], v[kk]
+    o = np.argsort(r, kind='stable')
+    r, v = r[o], v[o]
+    edges = np.searchsorted(r, np.arange(r_max + 2))
+    for k in range(1, r_max + 1):
+        vals = v[edges[k]:edges[k + 1]]
+        if vals.size and np.percentile(vals, pct) < level * sigma:
+            return float(k)
+    return float(r_max)
+
+
+def spike_angles(vis, sigma, cy, cx, r_in, r_out, exclude=None):
+    """Directions (radians) of the diffraction spikes of a bright star: angle
+    bins (4 deg) between r_in and r_out whose mean log brightness exceeds that
+    of their surroundings (8-32 deg away) by SPIKE_CONTRAST, in both the inner
+    and the outer half of the ring (a galaxy seldom lines up radially like a
+    spike over the whole ring). Pixels in ``exclude`` (other sources, such as
+    the target galaxy) are left out, so a galaxy lying in the ring is not
+    taken for a spike; a real spike crossing it still shows outside it."""
+    H, W = vis.shape
+    r_out = int(np.ceil(r_out))
+    y0, y1, x0, x1 = max(cy - r_out, 0), min(cy + r_out + 1, H), max(cx - r_out, 0), min(cx + r_out + 1, W)
+    sub = np.log10(1 + np.clip(vis[y0:y1, x0:x1], 0, None) / sigma)
+    yy, xx = np.indices(sub.shape)
+    dy, dx = yy + y0 - cy, xx + x0 - cx
+    if exclude is not None:
+        # r = 0 (< r_in) puts these pixels outside every ring.
+        dy = np.where(exclude[y0:y1, x0:x1], 0, dy); dx = np.where(exclude[y0:y1, x0:x1], 0, dx)
+    r = np.hypot(dy, dx)
+    tb = ((np.arctan2(dy, dx) + np.pi) / (2 * np.pi) * 90).astype(int) % 90
+    r_mid = 0.5 * (r_in + r_out)
+    hits = []
+    for lo, hi in ((r_in, r_mid), (r_mid, r_out)):
+        sel = (r >= lo) & (r < hi)
+        cnt = np.bincount(tb[sel], minlength=90)
+        if (cnt > 0).sum() < 20:              # a star in a corner still shows a quarter of its spikes
+            return []
+        prof = np.where(cnt > 0, np.bincount(tb[sel], sub[sel], minlength=90) / np.maximum(cnt, 1), np.nan)
+        base = np.array([np.nanmedian(np.r_[prof[(b + np.arange(2, 9)) % 90], prof[(b - np.arange(2, 9)) % 90]])
+                         for b in range(90)])
+        hits.append(np.nan_to_num(prof - base, nan=-np.inf) > SPIKE_CONTRAST)
+    good = hits[0] & hits[1]
+    if not good.any():
+        return []
+    # One direction per run of neighbouring bins.
+    lab, n = ndimage.label(np.r_[good, good[:1]])
+    angles = []
+    for j in range(1, n + 1):
+        b = np.flatnonzero(lab[:90] == j)
+        if not len(b):
+            continue
+        angles.append((b.mean() + 0.5) / 90 * 2 * np.pi - np.pi)
+    return angles
+
+
+def star_mask(shape, cy, cx, r_halo, angles, r_spike):
+    """Pixels of a star's halo (disc of radius r_halo) and of its spikes
+    (rays from the star along ``angles``, from r_spike outwards)."""
+    yy, xx = np.indices(shape)
+    dy, dx = yy - cy, xx - cx
+    r = np.hypot(dy, dx)
+    m = r <= r_halo
+    for a in angles:
+        along = dx * np.cos(a) + dy * np.sin(a)
+        perp = np.abs(-dx * np.sin(a) + dy * np.cos(a))
+        m |= (along >= r_spike) & (perp <= SPIKE_HALF_WIDTH + 0.03 * along)
+    return m
+
+
 def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
     """Full measurement vector of one cutout.
 
@@ -856,18 +1183,92 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
         return None, None
     sigma = noise_sigma(vis, mask)
     mask_c = clean_mask(mask)
+    sat = fill_saturated(imgs, vis_i, mask_c, sigma)      # in place: vis is imgs[vis_i]
+    f[FI['n_sat_cores']] = ndimage.label(sat)[1]
     trails = []
-    labels, comps, t = find_components(vis, mask_c, sigma, trails)
+    labels, comps, t = find_components(vis, mask_c, sigma, trails, sat)
     if t == 0:
         return None, None
     T = comps[t]
+    yy, xx = np.indices(vis.shape)
+
+    # ---- trails touching or crossing sources: their pixels get a label of
+    # their own (left out symmetrically, like any companion). A target that
+    # is mostly trail is not measured. ----
+    Yt, Xt = np.nonzero(labels == t)
+    if len(Yt) >= 20:
+        ev = np.linalg.eigvalsh(np.cov(np.vstack([Yt, Xt]).astype(float)))
+        if ev[1] > 0 and np.sqrt(max(ev[0], 0) / ev[1]) < TRAIL_Q_MAX and 4 * np.sqrt(ev[1]) >= TRAIL_MIN_LEN:
+            return None, None                   # the target itself is a trail piece
+    line, n_line = trail_lines(vis, mask_c, sigma)
+    if n_line:
+        n_before = T['npix']
+        labels[line & (labels > 0)] = labels.max() + 1
+        if (labels == t).sum() < 0.5 * n_before:
+            return None, None
+        _remeasure(vis, labels, comps, yy, xx)
+        T = comps[t]
+        trails.append(n_line)
+
+    # ---- is the target itself a star? Very bright, compact (half-light radius
+    # within 3 PSF FWHM, which keeps out galaxies with a saturated nucleus),
+    # with diffraction spikes, and either saturated at its peak or an
+    # unresolved point source. Bright galaxy nuclei are blanked in the cutouts
+    # too, so saturation alone does not make a star. ----
+    ts = star_test(imgs, labels, t, -1, T, sigma, psf, psf_fwhm, vis_i, red_i)
+    sat_peak = sat[max(T['py'] - 2, 0):T['py'] + 3, max(T['px'] - 2, 0):T['px'] + 3].any()
+    Wv = psf_fwhm[vis_i]
+    if ts['snr'] >= TARGET_STAR_SNR and T['r50'] <= 3 * Wv and len(spike_angles(
+            vis, sigma, T['py'], T['px'], 6 * Wv, 26 * Wv)) >= 2 and (
+            sat_peak or (ts['snr'] >= TARGET_STAR_SNR_UNSAT and
+                         np.isfinite(ts['size_ratio']) and ts['size_ratio'] < STAR_BRIGHT_SIZE and
+                         np.isfinite(ts['core_conc']) and ts['core_conc'] >= STAR_BRIGHT_CORE)):
+        f[FI['f_target_star']] = 1.0
+        f[FI['n_components']] = len(comps)
+        return f, meta
+    f[FI['f_target_star']] = 0.0
     others = sorted((k for k in comps if k != t), key=lambda k: -comps[k]['F'])
 
     # ---- star test of the brightest companions ----
     stars = {}
     for k in others[:MAX_STAR_TESTS]:
         stars[k] = star_test(imgs, labels, k, t, comps[k], sigma, psf, psf_fwhm, vis_i, red_i)
+        stars[k]['n_sat_px'] = int((sat & (labels == k)).sum())
     star_like = [k for k in stars if is_star_like(stars[k])]
+
+    # ---- bright stars: their halo and spike pieces are not galaxies, and the
+    # target's pixels under their halo or spikes are left out (given to the
+    # star, so they are excluded symmetrically like any companion) ----
+    n_t0 = T['npix']
+    bright = sorted((k for k in star_like if stars[k]['snr'] >= HALO_SNR), key=lambda k: -comps[k]['F'])
+    for k in bright:
+        if k not in comps:
+            continue
+        merge_star_fragments(labels, comps, t, k, yy, xx)
+        S = comps[k]
+        d_t = np.hypot(S['py'] - T['cy'], S['px'] - T['cx'])
+        Wf = psf_fwhm[vis_i]
+        r_h = halo_radius(vis, S['py'], S['px'], sigma, min(0.5 * d_t, 40 * Wf))
+        # Spikes stand out beyond the halo, where the star's light no longer
+        # fills every direction.
+        r_in = max(r_h, 6 * Wf)
+        ang = spike_angles(vis, sigma, S['py'], S['px'], r_in, r_in + 20 * Wf,
+                           exclude=(labels > 0) & (labels != k)) \
+            if stars[k]['snr'] >= SPIKE_SNR else []
+        sm_ = star_mask(vis.shape, S['py'], S['px'], r_h, ang, r_h)
+        take = sm_ & (labels > 0) & (labels != k) & ~np.isin(labels, [j for j in star_like if j != k])
+        # The target keeps its own centre.
+        take &= np.hypot(yy - T['cy'], xx - T['cx']) > max(T['r50'], 2.0)
+        labels[take] = k
+    if bright:
+        _remeasure(vis, labels, comps, yy, xx)
+        if t not in comps:
+            return None, None
+        T = comps[t]
+    f[FI['f_star_masked']] = 1.0 - T['npix'] / max(n_t0, 1)
+    f[FI['star_halo_reach']] = np.nan       # no bright star
+    others = sorted((k for k in comps if k != t), key=lambda k: -comps[k]['F'])
+    star_like = [k for k in star_like if k in comps]
     gal_comps = [k for k in others if k not in star_like]
 
     # Subtract the PSF model of star-like companions from a copy of VIS used for
@@ -886,6 +1287,36 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
         sub = pm[ys.start - y0:ys.stop - y0, xs.start - x0:xs.stop - x0]
         region = (labels[ys, xs] != 0) & (labels[ys, xs] != k)
         work[ys, xs] = np.where(region, work[ys, xs] - sub, work[ys, xs])
+    # A bright star's halo reaches far beyond the PSF model: its smooth light
+    # gradient across a galaxy looks like asymmetry. Subtract the star's
+    # radial median profile (median per 1-px annulus of the pixels not in
+    # other sources, so galaxies and spikes barely move it) from the other
+    # sources' pixels.
+    for k in [k for k in bright if k in comps]:
+        S = comps[k]
+        r = np.hypot(yy - S['py'], xx - S['px'])
+        r_max = np.hypot(S['py'] - T['cy'], S['px'] - T['cx']) + 2 * T['r80']
+        ri = r.astype(int)
+        bg = ((labels == 0) | (labels == k)) & (ri <= r_max)
+        n_r = int(r_max) + 1
+        prof = np.zeros(n_r)
+        for q in range(n_r):
+            v = vis[bg & (ri == q)]
+            if v.size >= 8:
+                prof[q] = max(np.median(v), 0.0)
+        r0 = PSF_HALF if stars[k]['model'] is not None else 0
+        region = (labels != 0) & (labels != k) & (r > r0) & (ri < n_r)
+        work[region] -= prof[ri[region]]
+        d_tc = np.hypot(S['py'] - T['cy'], S['px'] - T['cx'])
+        r_vis = halo_radius(vis, S['py'], S['px'], sigma, d_tc + 2 * T['r80'], pct=50, level=0.5,
+                            keep=labels != t)
+        reach = (r_vis - (d_tc - T['r50'])) / max(T['r50'], 1.0)
+        # Only a star with spikes and a halo larger than the target can hide
+        # it; fainter stars just blend.
+        if stars[k]['snr'] < SPIKE_SNR or r_vis < 1.5 * T['r80']:
+            continue
+        if not reach <= f[FI['star_halo_reach']]:
+            f[FI['star_halo_reach']] = reach
 
     f[FI['n_components']] = 1 + len(others)
     f[FI['n_star_like']] = len(star_like)
@@ -893,7 +1324,6 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
 
     # ---- target alone ----
     rot = Rotator(vis.shape)
-    yy, xx = rot.yy, rot.xx
     r_ell_t = _ell_radius(yy, xx, T['cy'], T['cx'], T['q'], T['pa'])
     at = asymmetry(work, labels, t, sigma, rot, int(round(2 * T['cy'])), int(round(2 * T['cx'])),
                    r_ell=r_ell_t, r50=T['r50'])
@@ -912,7 +1342,7 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
         for n, v in zip(('x_A', 'x_A_outer', 'x_A_shape', 'x_tidal_area', 'x_tidal_flux'), real - tw):
             f[FI[n]] = v
     f[FI['f_asym_ok']] = float(asym_ok)
-    f[FI['f_trail']] = float(bool(trails and trails[0] > 0))
+    f[FI['f_trail']] = float(sum(trails) > 0)
     if at is not None:
         Jt = symmetric_fill(work, labels, t, at)
         a1, ph1, a2, ph2, sh = fourier_shift(Jt, T['cy'], T['cx'], r_ell_t, T['r50'], T['r80'])
@@ -920,7 +1350,8 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
 
     # ---- most star-like companion ----
     f[FI['f_has_companion']] = float(len(others) > 0)
-    tested = [k for k in stars if np.isfinite(stars[k]['size_ratio']) and comps[k]['peak'] >= 5 * sigma]
+    tested = [k for k in stars if k in comps and np.isfinite(stars[k]['size_ratio'])
+              and comps[k]['peak'] >= 5 * sigma]
     if tested:
         # The companion that passed the star test (brightest first); if none
         # did, the most point-like one.
@@ -964,7 +1395,16 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
                 A_list.append(at['A'])
                 As_list.append(at['A_shape'])
         r_ell_c = _ell_radius(yy, xx, C['cy'], C['cx'], C['q'], C['pa'])
-        ac = asymmetry(work, labels, kp, sigma, rot, int(round(2 * C['cy'])), int(round(2 * C['cx'])))
+        ac = asymmetry(work, labels, kp, sigma, rot, int(round(2 * C['cy'])), int(round(2 * C['cx'])),
+                       r_ell=r_ell_c, r50=C['r50'])
+        if ac is not None and ac['excl'] <= ASYM_MAX_EXCL:
+            # The companion's own disturbance, against its own noise twin.
+            tdc = tidal_structures(ac, r_ell_c, C['r80'], C['r50'], sigma, C['F'], C['npix'])
+            twc, twc_sd = noise_twin(work, labels, kp, ac, sigma, rot, r_ell_c, C,
+                                     zlib.crc32(vis.tobytes()) + 1)
+            f[FI['c_x_A_shape']] = ac['A_shape'] - twc[2]
+            f[FI['c_x_A_shape_err']] = twc_sd[2]
+            f[FI['c_x_tidal_flux']] = tdc['flux'] - twc[4]
         if ac is not None:
             Jc = symmetric_fill(work, labels, kp, ac)
             b1, q1, b2, q2, shc = fourier_shift(Jc, C['cy'], C['cx'], r_ell_c, C['r50'], C['r80'])
