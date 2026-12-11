@@ -121,10 +121,10 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
     ``mode='refine'`` runs only the refinement step on a finished run in
     ``path_model_dir`` (made with 'full' or 'train_and_predict'): the galaxies
     of the clusters listed in ``refine_clusters`` are measured again and sorted
-    into ten classes (interacting, interacting_single, galaxy_blend, single,
-    each also as <class>_with_star when a star is blended in; star when the
-    central object is a star; in_star_halo when the galaxy lies inside a
-    bright star's halo) by fixed rules, written to
+    into nine classes (interacting, interacting_single, galaxy_blend, single,
+    each also as <class>_with_star when a star is blended in, or when the
+    central object is itself a star (galaxy_blend_with_star); in_star_halo
+    when the galaxy lies inside a bright star's halo) by fixed rules, written to
     ``final_morph_clust<run>_refined.npz`` (see ``code/refine_blends.py``).
     ``refine_psf_path`` optionally gives your own PSF file (FITS, one image
     extension per band named by EXTNAME, or a cube; or the

@@ -1,10 +1,9 @@
 """
 ``mode='refine'``: sort the galaxies of chosen ("marked") morphological
-clusters into ten classes: interacting pairs, disturbed single galaxies,
+clusters into nine classes: interacting pairs, disturbed single galaxies,
 galaxy blends without visible interaction and single galaxies, each split
 into "no star in the image" and "_with_star" (a star blended with it), and
-'star' (the central object is a star, not a galaxy) and 'in_star_halo' (the
-galaxy lies inside a bright star's halo).
+'in_star_halo' (the galaxy lies inside a bright star's halo).
 
 It runs on a finished run in ``path_model_dir`` and never repeats Stages 1-8:
 
@@ -32,18 +31,20 @@ Steps
      galaxy_blend       - not disturbed, with a galaxy companion;
      single             - not disturbed, no galaxy companion;
    each with the suffix _with_star when a companion passed the star test;
-     star               - the object at the cutout centre is itself a star;
      in_star_halo       - the galaxy lies inside the halo of a bright, spiked
                           star (takes priority over the four classes).
    Stars do not decide the rest: their PSF model (and, for bright stars, the
    radial halo profile) is subtracted, their pixels, halo and spikes left
    out before the disturbance is measured, and they are not galaxy
    companions.
-   Disturbed: the outline of the target's light is asymmetric (shape
-   asymmetry above that of its symmetric noise twins - the same galaxy made
-   symmetric, with new noise, cut at 1 sigma - by >= DISTURB_SHAPE and by
-   >= DISTURB_NSIGMA times the twins' spread) AND a coherent tidal structure
-   outside r80 holds >= DISTURB_TIDAL of the flux (beyond the twins'). Measured against the twin, noise and the ragged 1-sigma
+   Disturbed: a coherent tidal structure outside r80 holds >= DISTURB_TIDAL
+   of the flux (beyond that of its symmetric noise twins - the same galaxy
+   made symmetric, with new noise, cut at 1 sigma) AND either the outline of
+   the target's light is asymmetric (shape asymmetry above the twins' by
+   >= DISTURB_SHAPE and by >= DISTURB_NSIGMA times the twins' spread) or its
+   light is (light asymmetry above the twins' by >= DISTURB_LIGHT). Both are
+   rotated about the nucleus, so a lopsided disc or an off-centre bulge
+   counts. Measured against the twin, noise and the ragged 1-sigma
    mask edge do not count, so the rule holds for small, faint galaxies
    (dwarfs, distant galaxies) as for large, bright ones. A pair is disturbed
    when either galaxy is (the companion measured against its own twins); a
@@ -56,7 +57,7 @@ Steps
 Outputs (in path_model_dir)
 ---------------------------
 * final_morph_clust<run>_refined.npz - one row per marked galaxy: object_id,
-  orig_label, refined_label (0-9 in the CLASSES order, -1 = cutout too
+  orig_label, refined_label (0-8 in the CLASSES order, -1 = cutout too
   small or disturbance not measurable), refined_class (the class name or 'unmeasured'),
   has_star (a star blended with the galaxy), disturbance_score (x_A_shape),
   features (float32, n_galaxies x n_features), feature_names,
@@ -67,9 +68,11 @@ Outputs (in path_model_dir)
 * refined_psf_check_model_<run>.png - the empirical PSF and its star sample
 * refined_disturbance_model_<run>.png - disturbance scores and the threshold
 * refined_class_summary_model_<run>.png - median measurements per class
-* montage_<run>_refined_<style>/<class>_<style>.png - 30 random galaxies of
-  each class, styles rgb, mono, unsharp_large, unsharp_small, lsb; the
-  star is circled in cyan and the galaxy companion in yellow (not in lsb).
+* montage_<run>_refined/<class>/<class>_<NN>.png - 300 random galaxies of
+  each class in panels of 20; per galaxy the RGB cutout (star circled in
+  cyan, galaxy companion in yellow), VIS with a faint-light stretch, the
+  light residual (image minus its 180-degree rotation about the nucleus)
+  and the shape residual (the 1-sigma outline against its rotation).
 """
 import gc
 import glob
@@ -89,10 +92,10 @@ from tqdm import tqdm
 
 import refine_measure as rm
 from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_columns
-from image_montage import make_plot_lupton, make_plot_mono, make_plot_unsharp
+from astropy.visualization import make_lupton_rgb
 
-VERSION = 8             # classification version
-MEASURE_VERSION = 6     # measurement version (features); unchanged: measurements are reused
+VERSION = 13            # classification and montage version
+MEASURE_VERSION = 7     # measurement version (features); unchanged: measurements are reused
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
 PSF_SEED = 42
@@ -104,29 +107,34 @@ DEFAULT_PSF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 
 # ---- the classes, in refined_label order ----
 BASE_CLASSES = ('interacting', 'interacting_single', 'galaxy_blend', 'single')
-CLASSES = tuple(c + sfx for c in BASE_CLASSES for sfx in ('', '_with_star')) + ('star', 'in_star_halo')
-# 'star': the object at the cutout centre is itself a star (saturated, or a
-# very bright unresolved source), not a galaxy. 'in_star_halo': the galaxy lies
-# inside the halo of a bright, spiked star, so its disturbance cannot be judged.
-# A galaxy is disturbed when (1) the outline of its light is asymmetric: its
-# shape asymmetry exceeds that of its symmetric noise twins by >= DISTURB_SHAPE
-# and by >= DISTURB_NSIGMA times the twins' spread (x_A_shape, x_A_shape_err),
-# and (2) a coherent tidal structure (tail, plume, bridge, shell) lies outside
-# its r80 ellipse, holding >= DISTURB_TIDAL of its flux beyond what the twins
-# show (x_tidal_flux). (2) keeps out galaxies that are irregular or clumpy all
-# over (common among dwarfs) but show no tidal feature. See
-# refine_measure.noise_twin. Calibrated by eye on Euclid galaxies of
-# 10^7-10^12 Msun at z < 0.5.
+CLASSES = tuple(c + sfx for c in BASE_CLASSES for sfx in ('', '_with_star')) + ('in_star_halo',)
+# 'in_star_halo': the galaxy lies inside the halo of a bright, spiked star, so
+# its disturbance cannot be judged. A cutout whose central object is itself a
+# star (f_target_star) goes to galaxy_blend_with_star.
+# A galaxy is disturbed when a coherent tidal structure (tail, plume, bridge,
+# shell) lies outside its r80 ellipse, holding >= DISTURB_TIDAL of its flux
+# beyond what its symmetric noise twins show (x_tidal_flux), AND either
+# (1) the outline of its light is asymmetric: its shape asymmetry exceeds the
+# twins' by >= DISTURB_SHAPE and by >= DISTURB_NSIGMA times the twins' spread
+# (x_A_shape, x_A_shape_err), or (2) its light is asymmetric: light asymmetry
+# exceeds the twins' by >= DISTURB_LIGHT (x_A; catches lopsided bulges and
+# distortions inside the outline, and overlapping pairs whose shared outline
+# is left out). Both asymmetries are measured about the nucleus. The tidal
+# condition keeps out galaxies that are irregular or clumpy all over (common
+# among dwarfs) but show no tidal feature. See refine_measure.noise_twin.
+# Calibrated by eye on Euclid galaxies of 10^7-10^12 Msun at z < 0.5.
 DISTURB_SHAPE = 0.06
 DISTURB_NSIGMA = 3.0
-DISTURB_TIDAL = 0.01
+DISTURB_LIGHT = 0.20
+DISTURB_TIDAL = 0.005
 # A galaxy is 'in_star_halo' when the visible halo of a spiked star (peak >=
 # rm.SPIKE_SNR, halo larger than the galaxy) reaches to within this many r50
 # of the galaxy's half-light ellipse (feature star_halo_reach). Calibrated by
 # eye: from about -2.5 on the galaxy sits inside the halo.
 HALO_REACH = -2.5
-MONTAGE_N = 30          # random galaxies shown per class
-STYLES = ('rgb', 'mono', 'unsharp_large', 'unsharp_small', 'lsb')
+MONTAGE_N = 300         # random galaxies shown per class
+MONTAGE_PER_PANEL = 20  # galaxies per montage panel (image)
+MONTAGE_COLS = 4        # galaxies per panel row
 
 
 def _sha(values):
@@ -213,9 +221,9 @@ def collect_marked(source, files, path_model_dir, refine_clusters, catalog_path,
 _W = {}
 
 
-def _init_worker(path_data_dir, vis_i, red_i, psf=None, fwhm=None):
+def _init_worker(path_data_dir, vis_i, red_i, psf=None, fwhm=None, rgb_i=None):
     np.seterr(all='ignore')
-    _W.update(dir=path_data_dir, vis_i=vis_i, red_i=red_i, psf=psf, fwhm=fwhm)
+    _W.update(dir=path_data_dir, vis_i=vis_i, red_i=red_i, psf=psf, fwhm=fwhm, rgb_i=rgb_i)
 
 
 def _psf_task(args):
@@ -379,12 +387,17 @@ def measure_all(table, work_dir, path_data_dir, vis_i, red_i, psf, fwhm, threads
 # --------------------------------------------------------------------------
 # 4. Classes
 # --------------------------------------------------------------------------
-def _disturbed(score, err, tidal):
-    """The fixed disturbance rule on one galaxy's measurements (NaN: False)."""
+def _disturbed(score, err, tidal, light=None):
+    """The fixed disturbance rule on one galaxy's measurements (NaN: False).
+    ``light`` (x_A) is not measured for the companion; without it only the
+    shape route counts."""
     score = np.nan_to_num(np.asarray(score, np.float64), nan=-np.inf)
     err = np.nan_to_num(np.asarray(err, np.float64), nan=np.inf)
     tidal = np.nan_to_num(np.asarray(tidal, np.float64), nan=-np.inf)
-    return (score >= DISTURB_SHAPE) & (score >= DISTURB_NSIGMA * err) & (tidal >= DISTURB_TIDAL)
+    asym = (score >= DISTURB_SHAPE) & (score >= DISTURB_NSIGMA * err)
+    if light is not None:
+        asym |= np.nan_to_num(np.asarray(light, np.float64), nan=-np.inf) >= DISTURB_LIGHT
+    return asym & (tidal >= DISTURB_TIDAL)
 
 
 def classify(F, measured):
@@ -398,8 +411,8 @@ def classify(F, measured):
     measured against its own noise twin: a bridge or tail can lie in either
     galaxy's segment). When the disturbance cannot be measured (the target
     mostly hidden by companions, and no disturbed companion) the galaxy is
-    'unmeasured'. A cutout whose central object is a star is 'star'; a
-    galaxy inside the halo of a bright, spiked star (the star's visible halo
+    'unmeasured'. A cutout whose central object is itself a star is
+    'galaxy_blend_with_star'; a galaxy inside the halo of a bright, spiked star (the star's visible halo
     reaches within HALO_REACH r50 of its half-light ellipse) is
     'in_star_halo', whatever its disturbance.
     The disturbance score is the larger excess of the two galaxies."""
@@ -409,89 +422,163 @@ def classify(F, measured):
     gal = col('f_has_gal_comp') == 1
     target_star = col('f_target_star') == 1
     in_halo = col('star_halo_reach') >= HALO_REACH       # NaN (no spiked star): False
-    dist_t = _disturbed(t_score, col('x_A_shape_err'), col('x_tidal_flux'))
+    dist_t = _disturbed(t_score, col('x_A_shape_err'), col('x_tidal_flux'), col('x_A'))
     dist_c = gal & _disturbed(c_score, col('c_x_A_shape_err'), col('c_x_tidal_flux'))
     dist = dist_t | dist_c
     known = np.isfinite(t_score) | dist_c
     base = np.where(dist, np.where(gal, 0, 1), np.where(gal, 2, 3))    # index into BASE_CLASSES
     label = np.where(measured & known, 2 * base + star, -1).astype(np.int32)
     label[measured & in_halo] = CLASSES.index('in_star_halo')
-    label[measured & target_star] = CLASSES.index('star')
+    label[measured & target_star] = CLASSES.index('galaxy_blend_with_star')
     cls = np.array([CLASSES[l] if l >= 0 else 'unmeasured' for l in label], dtype='<U32')
     score = np.where(gal & np.isfinite(c_score), np.fmax(t_score, c_score), t_score)
     score[label < 0] = np.nan
-    score[label == CLASSES.index('star')] = np.nan
-    has_star = (((label >= 0) & (label < CLASSES.index('star')) & star)
-                | (label == CLASSES.index('in_star_halo')))
+    score[measured & target_star] = np.nan
+    has_star = (((label >= 0) & (label < CLASSES.index('in_star_halo')) & star)
+                | (label == CLASSES.index('in_star_halo')) | (measured & target_star))
     return label, cls, score, has_star
 
 
 # --------------------------------------------------------------------------
 # 5. Viewing aids
 # --------------------------------------------------------------------------
-def make_plot_lsb(images_data, objectID, score, ax, vis_idx):
-    """Faint-light view: log stretch of VIS from the 1-sigma level, inverted
-    (dark on white), with the bright core saturated so tails and bridges show."""
-    v = np.nan_to_num(np.asarray(images_data[vis_idx], dtype=np.float64))
+def _lsb_stretch(v):
+    """Faint-light stretch of VIS: log10(1 + I / sigma_1) with sigma_1 the
+    1-sigma mask level, shown from 0 to its 95th percentile (dark on white)."""
     pos = v[v > 0]
     sig = pos.min() if pos.size else 1.0
     img = np.log10(1 + np.clip(v, 0, None) / sig)
     vmax = np.percentile(img[v > 0], 95) if pos.size else 1.0
-    ax.imshow(img, cmap='gray_r', origin='lower', vmin=0, vmax=max(vmax, 1e-3))
-    ax.set_axis_off()
+    return img, max(float(vmax), 1e-3)
 
 
-def _montage_class(task):
-    (name, title, df, out_dirs, path_data_dir, rgb_i, mono_i, vis_i) = task
-    n = len(df)
-    cols = 6 if n > 16 else max(int(np.ceil(np.sqrt(n))), 1)
+def _rgb_image(im, rgb_i):
+    """Lupton asinh RGB composite, as in the main montages."""
+    ch = [np.nan_to_num(np.asarray(im[k], np.float64)) * s for k, s in zip(rgb_i, (0.5, 0.7, 1.0))]
+    return make_lupton_rgb(*ch, Q=10, stretch=1.8)
+
+
+def _view_task(args):
+    """Everything the two montages show for one galaxy: the RGB composite of
+    the whole cutout, and - on a crop around the target and its galaxy
+    companion - the faint-light VIS image and the light and shape residuals
+    behind its asymmetries."""
+    obj_id, tile, gx, gy, gr = args
+    try:
+        im = np.load(rm.cutout_path(_W['dir'], obj_id, tile), allow_pickle=True)
+    except Exception:
+        return None
+    out = {'rgb': _rgb_image(im, _W['rgb_i'])}
+    views = {}
+    try:
+        rm.measure_galaxy(im, _W['psf'], _W['fwhm'], _W['vis_i'], _W['red_i'], views=views)
+    except Exception as e:
+        print(f"refine montage: could not measure {obj_id}: {e}")
+    vis = np.nan_to_num(np.asarray(im[_W['vis_i']], np.float64))
+    H, W = vis.shape
+    if 'own' in views and views['own'].any():
+        ys, xs = np.nonzero(views['own'])
+        y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
+        if np.isfinite(gx):                     # keep the galaxy companion in view
+            y0, y1 = min(y0, gy - gr), max(y1, gy + gr)
+            x0, x1 = min(x0, gx - gr), max(x1, gx + gr)
+        cy, cx, h = (y0 + y1) / 2, (x0 + x1) / 2, max(y1 - y0, x1 - x0) / 2 + 4
+        y0, y1 = int(max(np.floor(cy - h), 0)), int(min(np.ceil(cy + h) + 1, H))
+        x0, x1 = int(max(np.floor(cx - h), 0)), int(min(np.ceil(cx + h) + 1, W))
+    else:
+        y0, y1, x0, x1 = 0, H, 0, W
+    sl = (slice(y0, y1), slice(x0, x1))
+    out['lsb'], out['lsb_max'] = _lsb_stretch(vis[sl])
+    if 'own' in views:
+        own, used = views['own'][sl], views['used'][sl]
+        # Square-root stretch (sign kept), so residuals in the faint outer
+        # parts show next to those of the bright core.
+        L = views['light'][sl].astype(np.float64)
+        L = np.where(used, np.sign(L) * np.sqrt(np.abs(L)), np.nan)
+        lim = np.nanpercentile(np.abs(L[own & used]), 99) if (own & used).any() else 1.0
+        out['light'], out['light_lim'] = L, max(float(lim), 1e-12)
+        # Shape residual: symmetric outline grey, excess red, deficit blue;
+        # pixels left out (other components or their partners) pale yellow.
+        sh, B = views['shape'][sl], views['outline'][sl]
+        rgb = np.ones(sh.shape + (3,))
+        rgb[~used & (own | B)] = (1.0, 0.95, 0.75)
+        rgb[used & B & (sh == 0)] = (0.75, 0.75, 0.75)
+        rgb[sh > 0] = (0.84, 0.15, 0.16)
+        rgb[sh < 0] = (0.13, 0.4, 0.75)
+        out['shape'] = rgb
+        out['centre'] = (views['cy'] - y0, views['cx'] - x0)
+    return out
+
+
+def _grid(fig, n, cols, per, pw, ph, gap, top, title_h):
+    """Axes for n objects in rows of ``cols``, each object ``per`` panels of
+    pw x ph inches, objects separated by ``gap`` inches."""
+    Wf, Hf = fig.get_size_inches()
+    axes = []
+    for k in range(n):
+        r, c = divmod(k, cols)
+        x = gap / 2 + c * (per * pw + gap)
+        y = Hf - top - (r + 1) * (ph + title_h)
+        axes.append([fig.add_axes([(x + j * pw) / Wf, y / Hf, pw / Wf, ph / Hf]) for j in range(per)])
+    return axes
+
+
+def _montage_panel(path, title, df, results):
+    """One panel: per galaxy RGB, faint-light VIS, light residual and shape
+    residual side by side, MONTAGE_COLS galaxies per row."""
+    n, cols = len(df), MONTAGE_COLS
     rows = int(np.ceil(n / cols))
-    figs = {st: plt.subplots(rows, cols, figsize=(cols * 4, rows * 4)) for st in STYLES}
-    axes = {st: np.atleast_1d(figs[st][1]) for st in STYLES}
-    for i, r in enumerate(df.itertuples()):
-        p = rm.cutout_path(path_data_dir, r.object_id, r.tile_index)
-        if not os.path.exists(p):
-            for st in STYLES:
-                axes[st].flat[i].set_axis_off()
+    pw, gap, th, top = 2.2, 0.45, 0.5, 1.6
+    fig = plt.figure(figsize=(cols * (4 * pw + gap), top + rows * (pw + th)))
+    axes = _grid(fig, n, cols, 4, pw, pw, gap, top, th)
+    for (a0, a1, a2, a3), r, res in zip(axes, df.itertuples(), results):
+        for a in (a0, a1, a2, a3):
+            a.set_xticks([]); a.set_yticks([])
+        if res is None:
             continue
-        im = np.load(p, allow_pickle=True)
-        make_plot_lupton(im, r.object_id, 0.0, axes['rgb'].flat[i], rgb_i)
-        make_plot_mono(im, r.object_id, 0.0, axes['mono'].flat[i], mono_i)
-        make_plot_unsharp(im, r.object_id, 0.0, axes['unsharp_large'].flat[i], kernel_fraction=0.3, rgb_indices=rgb_i)
-        make_plot_unsharp(im, r.object_id, 0.0, axes['unsharp_small'].flat[i], kernel_fraction=0.1, rgb_indices=rgb_i)
-        make_plot_lsb(im, r.object_id, 0.0, axes['lsb'].flat[i], vis_i)
-        for st in STYLES:
-            axes[st].flat[i].set_title(f"{r.object_id}\nshape asym. excess: {r.score:.2f}", fontsize=10)
-            if st != 'lsb':
-                for x, y, rad, col in ((r.gx, r.gy, r.gr, 'yellow'), (r.sx, r.sy, r.sr, 'cyan')):
-                    if np.isfinite(x):
-                        axes[st].flat[i].add_patch(Circle((x, y), rad, fill=False, color=col, lw=1.8))
-    for st in STYLES:
-        for i in range(len(df), axes[st].size):
-            axes[st].flat[i].set_axis_off()
-        fig = figs[st][0]
-        fig.suptitle(f"{title} ({st})", fontsize=20)
-        fig.tight_layout()
-        fig.savefig(os.path.join(out_dirs[st], f"{name}_{st}.png"))
-        fig.clf()
-        plt.close(fig)
+        a0.imshow(res['rgb'], origin='lower')
+        for x, y, rad, col in ((r.gx, r.gy, r.gr, 'yellow'), (r.sx, r.sy, r.sr, 'cyan')):
+            if np.isfinite(x):
+                a0.add_patch(Circle((x, y), rad, fill=False, color=col, lw=1.2))
+        a0.set_title(f"{r.object_id}\nlight {r.light:.2f}  shape {r.shape:.2f}", fontsize=9, loc='left')
+        a1.imshow(res['lsb'], cmap='gray_r', origin='lower', vmin=0, vmax=res['lsb_max'])
+        a1.set_title('VIS faint light', fontsize=8)
+        if 'light' in res:
+            a2.imshow(res['light'], cmap='RdBu_r', origin='lower', vmin=-res['light_lim'], vmax=res['light_lim'])
+            a3.imshow(res['shape'], origin='lower', interpolation='nearest')
+            for a in (a2, a3):
+                a.plot(res['centre'][1], res['centre'][0], '+', color='lime', ms=7, mew=1.3)
+        a2.set_title('light residual', fontsize=8)
+        a3.set_title('shape residual', fontsize=8)
+    fig.suptitle(f"{title}\n"
+                 "1: RGB of the cutout (star circled cyan, galaxy companion yellow).   2: VIS, faint-light stretch "
+                 "(crop around the target and its companion).\n"
+                 "3: light residual, the image minus its 180° rotation about the nucleus (+), square-root "
+                 "stretch; red = excess, blue = deficit, white = left out.\n"
+                 "4: shape residual, the 1σ outline against its rotation; red = outline with no rotated partner, "
+                 "blue = rotated outline with no pixel, grey = symmetric, yellow = left out (other components).   "
+                 "Titles: light and shape asymmetry above the noise twins'.",
+                 fontsize=12, y=1 - 0.1 / fig.get_size_inches()[1])
+    fig.savefig(path, dpi=70)
+    plt.close(fig)
 
 
-def make_montages(table, label, score, meta, run_number, path_model_dir, path_data_dir,
-                  rgb_i, mono_i, vis_i, workers, seed=42):
-    """One montage per class and style: MONTAGE_N galaxies drawn at random
-    (seeded), ordered by the disturbance score. The star (in _with_star
-    classes) is circled in cyan, the galaxy companion in yellow; ``meta`` None
+def make_montages(table, label, F, meta, run_number, path_model_dir, path_data_dir,
+                  rgb_i, vis_i, red_i, psf, fwhm, workers, seed=42):
+    """Montages in montage_<run>_refined/<class>/: MONTAGE_N galaxies of the
+    class drawn at random (seeded), ordered by shape asymmetry, in panels
+    <class>_<NN>.png of MONTAGE_PER_PANEL galaxies. Each galaxy is shown as
+    its RGB cutout (star circled in cyan, galaxy companion in yellow), VIS
+    with a faint-light stretch, and the light and shape residuals behind its
+    asymmetries (the target is measured again to draw them). ``meta`` None
     (an old catalogue without companion_circles) draws no circles."""
-    out_dirs = {st: os.path.join(path_model_dir, f'montage_{run_number}_refined_{st}') for st in STYLES}
-    for d in out_dirs.values():
-        os.makedirs(d, exist_ok=True)
+    root = os.path.join(path_model_dir, f'montage_{run_number}_refined')
     df = pd.DataFrame({'object_id': table['object_id'].to_numpy(), 'tile_index': table['tile_index'].to_numpy(),
-                       'label': label, 'score': score})
+                       'label': label, 'light': F[:, rm.FI['x_A']], 'shape': F[:, rm.FI['x_A_shape']]})
     if meta is None:
         meta = np.full((len(df), rm.N_META), np.nan)
     lab = np.maximum(label, 0)
-    has_star = (((label >= 0) & (label < CLASSES.index('star')) & (lab % 2 == 1))
+    has_star = (((label >= 0) & (label < CLASSES.index('in_star_halo')) & (lab % 2 == 1))
                 | (label == CLASSES.index('in_star_halo')))
     has_gal = (label >= 0) & np.isin(lab // 2, [0, 2])        # interacting, galaxy_blend
     for pre, cols, keep in (('s', (0, 1, 2), has_star), ('g', (3, 4, 5), has_gal)):
@@ -499,19 +586,30 @@ def make_montages(table, label, score, meta, run_number, path_model_dir, path_da
         df[pre + 'y'] = np.where(keep, meta[:, cols[1]], np.nan)
         # Circles drawn well outside the source, so bright stars' rings do not hide them.
         df[pre + 'r'] = np.fmax(meta[:, cols[2]] * 1.5, 6.0)
-    tasks = []
-    for G, name in enumerate(CLASSES):
-        part = df[df['label'] == G]
-        if part.empty:
-            continue
-        sub = part.sample(n=min(MONTAGE_N, len(part)), random_state=seed).sort_values('score', ascending=False)
-        tasks.append((name, f"{name} | {len(part)} galaxies ({len(sub)} random ones shown)", sub,
-                      out_dirs, path_data_dir, rgb_i, mono_i, vis_i))
-    if not tasks:
-        return
-    with Pool(max(1, min(workers, len(tasks)))) as pool:
-        for _ in tqdm(pool.imap_unordered(_montage_class, tasks), total=len(tasks), desc="Refined montages"):
-            pass
+    _W['rgb_i'] = rgb_i
+    with Pool(max(1, workers), initializer=_init_worker,
+              initargs=(path_data_dir, vis_i, red_i, psf, fwhm, rgb_i)) as pool:
+        for G, name in enumerate(CLASSES):
+            part = df[df['label'] == G]
+            if part.empty:
+                continue
+            sub = part.sample(n=min(MONTAGE_N, len(part)), random_state=seed)
+            sub = sub.sort_values('shape', ascending=False, na_position='last')
+            tasks = list(zip(sub['object_id'], sub['tile_index'], sub['gx'], sub['gy'], sub['gr']))
+            results = list(tqdm(pool.imap(_view_task, tasks, chunksize=4), total=len(tasks),
+                                desc=f"Refined montages: {name}"))
+            d = os.path.join(root, name)
+            os.makedirs(d, exist_ok=True)
+            for old in glob.glob(os.path.join(d, f'{name}_*.png')):
+                os.remove(old)
+            n_pan = int(np.ceil(len(sub) / MONTAGE_PER_PANEL))
+            for k in range(n_pan):
+                sl = slice(k * MONTAGE_PER_PANEL, (k + 1) * MONTAGE_PER_PANEL)
+                _montage_panel(os.path.join(d, f'{name}_{k + 1:02d}.png'),
+                               f"{name} | {len(part)} galaxies, {len(sub)} random ones shown | panel {k + 1} of {n_pan}",
+                               sub.iloc[sl], results[sl])
+            del results
+            gc.collect()
 
 
 SUMMARY_FEATURES = ('n_components', 'n_star_like', 'n_galaxy_comp', 's_size_ratio', 's_ring_index',
@@ -714,6 +812,8 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
     else:
         work_dir = None
         F, measured, META = reuse
+        with np.load(os.path.join(path_model_dir, f'refined_psf_model_{run_number}.npz'), allow_pickle=True) as d:
+            psf, fwhm = d['psf'], d['fwhm']
 
 
 
@@ -728,8 +828,8 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
     # ---- viewing aids ----
     plot_class_summary(F, label, os.path.join(path_model_dir, f'refined_class_summary_model_{run_number}.png'))
     plot_disturbance(score, label, os.path.join(path_model_dir, f'refined_disturbance_model_{run_number}.png'))
-    make_montages(table, label, score, META, run_number, path_model_dir, path_data_dir,
-                  rgb_band_indices, mono_band_index, vis_i, min(threads, montage_max_workers or threads))
+    make_montages(table, label, F, META, run_number, path_model_dir, path_data_dir,
+                  rgb_band_indices, vis_i, red_i, psf, fwhm, min(threads, montage_max_workers or threads))
 
     # ---- the data product ----
     arrays = {'object_id': table['object_id'].to_numpy(), 'orig_label': table['orig_label'].to_numpy(np.int32),

@@ -115,9 +115,11 @@ TARGET_STAR_SNR_UNSAT = 20000.0  # ... or an unresolved point source this bright
                                  # high-z galaxies reach a few thousand)
 HALO_SNR = 100.0          # stars at least this bright (peak / sigma) get their halo and spikes masked
 HALO_LEVEL = 2.0          # halo radius: where the 20th percentile of the light around the star drops below this (sigma)
+HALO_END_RINGS = 3        # ... for this many 1-px rings in a row (a blank image border near the star fills small rings)
 SPIKE_SNR = 1000.0        # spikes are searched around stars at least this bright
 SPIKE_CONTRAST = 0.25     # a spike: angle bin brighter than its neighbourhood by this (in log10(1 + I/sigma))
 SPIKE_HALF_WIDTH = 2.5    # spike mask half-width (px), growing by 3% of the distance from the star
+SPIKE_REFINE_STEP = 0.25  # spike directions refined to this (deg) along the whole spike
 FRAG_PEAK_TOL = 3.0       # a companion touching a bright star whose peak is within this (px) of its
                           # point nearest the star is a piece of the star's halo or spike
 TIDAL_SMOOTH = 2.0        # Gaussian smoothing of the residual for tidal structures
@@ -130,10 +132,13 @@ SHAPE_LEVEL = 0.7         # ... at this many sigma: 1-px noise tendrils of the 1
                           # it (~0.4 sigma after smoothing), tails >= 2 px wide at >= 1 sigma stay
 TWIN_N = 5                # noise twins per galaxy (see noise_twin): their mean is subtracted,
                           # their spread is the uncertainty (x_A_shape_err)
-SHAPE_CENTRE_SEARCH = 8   # shape asymmetry: its own centre, searched +/- this many half-pixel steps
-                          # around the outline's centroid (an outer disc slightly off-centre from
-                          # the nucleus is not a disturbance; a tail or plume is)
-CENTRE_SEARCH = 4         # asymmetry centre search: +/- this many half-pixel steps
+NUCLEUS_SMOOTH = 1.0      # asymmetry centre: the nucleus, found on the target's light smoothed by this (px).
+                          # Not the centre that minimises A: that moves towards excess light on one
+                          # side and hides a lopsided disc around an off-centre bulge.
+NUCLEUS_CORE = 3.0        # ... refined within +/- 1 px so the light within this radius (px, or r50/4) is most symmetric
+SUBPIXEL_STEP = 0.05      # ... and to this (px) by shifting the image with cubic interpolation
+SHAPE_CENTRE_SEARCH = 8   # shape_asymmetry() without a centre (for comparison only): searched +/- this
+                          # many half-pixel steps around the outline's centroid
 
 # Names of the measurement vector, in order. The prefix says which block a
 # feature belongs to: n_ counts, t_ target alone, s_ most star-like companion,
@@ -743,14 +748,24 @@ def asymmetry(img, labels, own, sigma, rot, c2y0, c2x0, r_ell=None, r50=None):
     its true value can be anything up to 1 sigma; it is taken as
     min(sigma, own value), the value least in favour of asymmetry, so the
     ragged mask edge of a faint or small galaxy does not count as asymmetry.
-    The centre is searched on a half-pixel grid to minimise A. Returns a dict
+    Both the light and the shape asymmetry are measured about the nucleus
+    (see nucleus_centre), not about the centre that minimises A: a lopsided
+    disc around an off-centre bulge is a disturbance, and a minimising
+    centre would move towards the excess light and hide it. Returns a dict
     including the residual R = I - I_rot (0 where unused) and the centre.
     """
     in_mask = labels > 0
     ok_lab = (labels == own) | (labels == 0)
     best = None
-    for c2y in range(c2y0 - CENTRE_SEARCH, c2y0 + CENTRE_SEARCH + 1):
-        for c2x in range(c2x0 - CENTRE_SEARCH, c2x0 + CENTRE_SEARCH + 1):
+    c2y0, c2x0 = nucleus_centre(img, labels, own, c2y0, c2x0, r50)
+    # Rotation maps pixels onto pixels only about whole or half pixels; the
+    # rest of the offset (up to 0.25 px) is removed by shifting the image, or
+    # a sharp nucleus leaves a false +/- pair at the centre.
+    sub = subpixel_offset(img, labels == own, c2y0, c2x0, r50)
+    if sub != (0.0, 0.0):
+        img = np.where(in_mask, ndimage.shift(img, (-sub[0], -sub[1]), order=3, mode='nearest'), img)
+    for c2y in (c2y0,):
+        for c2x in (c2x0,):
             ry, rx, inside = rot.partner(c2y, c2x)
             valid = inside & ok_lab & ok_lab[ry, rx] & ((labels == own) | (labels[ry, rx] == own))
             if valid.sum() < 10:
@@ -771,7 +786,8 @@ def asymmetry(img, labels, own, sigma, rot, c2y0, c2x0, r_ell=None, r50=None):
     # one-pixel tendrils that noise grows on the 1-sigma mask edge do not count
     # (structures >= 2 px wide, about the VIS FWHM, at >= 1 sigma survive).
     B = ndimage.gaussian_filter(np.where(own_m, img, 0.0), SHAPE_SMOOTH) > SHAPE_LEVEL * sigma
-    out['A_shape'] = shape_asymmetry(B, labels, own)
+    out['A_shape'] = shape_asymmetry(B, labels, own, centre=(c2y, c2x))
+    out['B'] = B
     if r_ell is not None:
         outer = valid & (r_ell > r50)
         den = np.abs(img[outer]).sum()
@@ -786,22 +802,94 @@ def asymmetry(img, labels, own, sigma, rot, c2y0, c2x0, r_ell=None, r50=None):
     return out
 
 
-def shape_asymmetry(B, labels, own, return_centre=False):
-    """Shape asymmetry of the outline B (bool image) about its own best centre.
+def nucleus_centre(img, labels, own, c2y0, c2x0, r50=None):
+    """The nucleus of component ``own``, in half-pixel units (2y, 2x).
 
-    The light-asymmetry centre sits on the nucleus; when the outer disc is
-    slightly off-centre from it (common in normal spirals), the whole outline
-    would count as asymmetric (a crescent on each side). So the centre is
-    searched on a half-pixel grid within +/- SHAPE_CENTRE_SEARCH half-pixels
-    of the outline's centroid, keeping the smallest value: a tail, plume or
-    bridge cannot be rotated away. Pixels of other components (and their
-    partners) are left out, as for the light asymmetry. Works on a crop
-    around the outline."""
+    The brightest point of its light smoothed by NUCLEUS_SMOOTH px, searched
+    within max(r50, 3) px of the starting centre (c2y0/2, c2x0/2) so a bright
+    clump far out in the disc is not taken; then the flux-weighted centroid
+    of the pixels connected to it above 90 % of its value, so a flat
+    (saturated, filled) core is centred on its middle and noise does not
+    move the centre by a whole pixel. Rounded to the nearest half pixel."""
+    own_m = labels == own
+    sm = ndimage.gaussian_filter(np.where(own_m, np.clip(img, 0, None), 0.0), NUCLEUS_SMOOTH)
+    yy, xx = np.indices(img.shape)
+    rw = max(r50 if r50 is not None and np.isfinite(r50) else 0.0, 3.0)
+    win = own_m & (np.hypot(yy - c2y0 / 2.0, xx - c2x0 / 2.0) <= rw)
+    if not win.any():
+        return c2y0, c2x0
+    k = np.argmax(np.where(win, sm, -np.inf))
+    py, px = np.unravel_index(k, img.shape)
+    lab, _ = ndimage.label(own_m & (sm >= 0.9 * sm[py, px]))
+    core = lab == lab[py, px]
+    w = sm[core]
+    cy, cx = (w * yy[core]).sum() / w.sum(), (w * xx[core]).sum() / w.sum()
+    c2y, c2x = int(round(2 * cy)), int(round(2 * cx))
+    # Refine within +/- 1 px to where the bulge itself (light within
+    # NUCLEUS_CORE px) is most symmetric: half a pixel off the nucleus leaves
+    # a strong +/- pair at the centre that is not a disturbance, while a
+    # lopsided disc further out cannot pull this centre.
+    I = np.where(own_m, img, 0.0)
+    rc = max(NUCLEUS_CORE, 0.25 * (r50 if r50 is not None and np.isfinite(r50) else 0.0))
+    H, W = img.shape
+    best = (np.inf, c2y, c2x)
+    for dy in range(-2, 3):
+        for dx in range(-2, 3):
+            ay, ax = c2y + dy, c2x + dx
+            sel = own_m & (np.hypot(yy - ay / 2.0, xx - ax / 2.0) <= rc)
+            ry, rx = ay - yy[sel], ax - xx[sel]
+            ins = (ry >= 0) & (ry < H) & (rx >= 0) & (rx < W)
+            if ins.sum() < 5:
+                continue
+            a = np.abs(I[sel][ins] - I[ry[ins], rx[ins]]).sum() / max(np.abs(I[sel][ins]).sum(), 1e-12)
+            if a < best[0]:
+                best = (a, ay, ax)
+    return best[1], best[2]
+
+
+def subpixel_offset(img, own_m, c2y, c2x, r50=None):
+    """Offset (dy, dx), within +/- 0.25 px, from the half-pixel point
+    (c2y/2, c2x/2) to the point about which the bulge (the target's light
+    within NUCLEUS_CORE px, or r50/4) is most symmetric, found by shifting a
+    stamp with cubic interpolation in SUBPIXEL_STEP steps."""
+    rc = max(NUCLEUS_CORE, 0.25 * (r50 if r50 is not None and np.isfinite(r50) else 0.0))
+    h = int(np.ceil(rc)) + 2
+    cy, cx = c2y / 2.0, c2x / 2.0
+    # Stamp symmetric about the centre point: flipping it is the rotation.
+    ys = np.arange(int(np.floor(cy - h)), int(np.ceil(cy + h)) + 1)
+    xs = np.arange(int(np.floor(cx - h)), int(np.ceil(cx + h)) + 1)
+    ys = ys[np.abs(ys - cy) <= h + 0.5]; xs = xs[np.abs(xs - cx) <= h + 0.5]
+    if (ys.min() < 0 or xs.min() < 0 or ys.max() >= img.shape[0] or xs.max() >= img.shape[1]
+            or not np.isclose(ys.mean(), cy) or not np.isclose(xs.mean(), cx)):
+        return 0.0, 0.0
+    st = np.where(own_m[np.ix_(ys, xs)], img[np.ix_(ys, xs)], 0.0)
+    yy, xx = np.meshgrid(ys - cy, xs - cx, indexing='ij')
+    core = np.hypot(yy, xx) <= rc
+    best = (np.inf, 0.0, 0.0)
+    for dy in np.arange(-0.25, 0.25 + 1e-9, SUBPIXEL_STEP):
+        for dx in np.arange(-0.25, 0.25 + 1e-9, SUBPIXEL_STEP):
+            s_ = ndimage.shift(st, (-dy, -dx), order=3, mode='nearest')
+            a = np.abs(s_ - s_[::-1, ::-1])[core].sum()
+            if a < best[0]:
+                best = (a, float(dy), float(dx))
+    return best[1], best[2]
+
+
+def shape_asymmetry(B, labels, own, return_centre=False, centre=None):
+    """Shape asymmetry of the outline B (bool image).
+
+    With ``centre`` (half-pixel units, as from nucleus_centre) it is measured
+    about that point only; this is what asymmetry() does. Without it the
+    centre is searched on a half-pixel grid within +/- SHAPE_CENTRE_SEARCH
+    half-pixels of the outline's centroid, keeping the smallest value (the
+    outline's most symmetric view, kept for comparison). Pixels of other
+    components (and their partners) are left out, as for the light
+    asymmetry. Works on a crop around the outline."""
     if not B.any():
         return (np.nan, np.nan, np.nan) if return_centre else np.nan
     H, W = B.shape
     Y, X = np.nonzero(B)
-    c2y0, c2x0 = int(round(2 * Y.mean())), int(round(2 * X.mean()))
+    c2y0, c2x0 = (int(round(2 * Y.mean())), int(round(2 * X.mean()))) if centre is None else centre
     m = SHAPE_CENTRE_SEARCH // 2 + 2
     hy = int(np.abs(Y - c2y0 / 2).max()) + m
     hx = int(np.abs(X - c2x0 / 2).max()) + m
@@ -823,6 +911,10 @@ def shape_asymmetry(B, labels, own, return_centre=False):
         v = inside & ok & ok[ryc, rxc] & (is_own | is_own[ryc, rxc])
         nb = np.count_nonzero(Bc & v)
         return np.count_nonzero((Bc != Bc[ryc, rxc]) & v) / (2 * nb) if nb >= 10 else np.inf
+    if centre is not None:
+        a = at(c2y0, c2x0)
+        a = float(a) if np.isfinite(a) else np.nan
+        return (a, c2y0 / 2.0, c2x0 / 2.0) if return_centre else a
     # Coarse grid (whole pixels), then the half-pixel neighbours of the best.
     S_ = SHAPE_CENTRE_SEARCH
     best = min((at(c2y, c2x), c2y, c2x) for c2y in range(c2y0 - S_, c2y0 + S_ + 1, 2)
@@ -1057,6 +1149,24 @@ def _remeasure(vis, labels, comps, yy, xx):
         comps[k].update(F=F, cy=cy, cx=cx, q=q, pa=pa, r50=r50, r80=r80, npix=int(sel.sum()))
 
 
+def split_detached(labels, t, T):
+    """After trail or spike pixels were taken out of the target, the pieces
+    of it no longer connected to its peak (other galaxies that deblending
+    had joined to it along the trail or spike) get a label of their own, so
+    they are left out of its measurements like any other source."""
+    lab, n = ndimage.label(labels == t, structure=np.ones((3, 3)))
+    if n <= 1:
+        return
+    main = lab[int(T['py']), int(T['px'])]
+    if main == 0:
+        main = 1 + int(np.argmax(ndimage.sum(np.ones_like(lab), lab, np.arange(1, n + 1))))
+    nxt = labels.max() + 1
+    for j in range(1, n + 1):
+        if j != main:
+            labels[lab == j] = nxt
+            nxt += 1
+
+
 def merge_star_fragments(labels, comps, t, star, yy, xx):
     """Pieces of a bright star's halo or spikes that deblending split off look
     like galaxy companions. A companion touching star ``star`` whose
@@ -1086,7 +1196,7 @@ def merge_star_fragments(labels, comps, t, star, yy, xx):
 def halo_radius(vis, cy, cx, sigma, r_max, pct=20, level=HALO_LEVEL, keep=None):
     """Radius (px) where the star's halo meets the noise: the 20th percentile
     of the light at that radius (pixels outside the mask count as 0) drops
-    below HALO_LEVEL sigma. A low percentile follows the star, not a galaxy
+    below HALO_LEVEL sigma for HALO_END_RINGS rings in a row. A low percentile follows the star, not a galaxy
     that covers only some angles. At most r_max. ``pct``/``level`` change
     the percentile and level (sigma); ``keep`` (bool image) limits the
     pixels used."""
@@ -1103,11 +1213,19 @@ def halo_radius(vis, cy, cx, sigma, r_max, pct=20, level=HALO_LEVEL, keep=None):
     o = np.argsort(r, kind='stable')
     r, v = r[o], v[o]
     edges = np.searchsorted(r, np.arange(r_max + 2))
+    # The halo ends at the first of HALO_END_RINGS rings in a row below the
+    # level: near a star close to the image edge, the blank border (or a
+    # blanked core) can fill a small ring for a few radii while the halo goes on.
+    below = []
     for k in range(1, r_max + 1):
         vals = v[edges[k]:edges[k + 1]]
-        if vals.size and np.percentile(vals, pct) < level * sigma:
-            return float(k)
-    return float(r_max)
+        below.append(bool(vals.size) and np.percentile(vals, pct) < level * sigma)
+        if len(below) >= HALO_END_RINGS and all(below[-HALO_END_RINGS:]):
+            return float(k - HALO_END_RINGS + 1)
+    tail = 0
+    while tail < len(below) and below[-1 - tail]:
+        tail += 1
+    return float(r_max - tail + 1) if tail else float(r_max)
 
 
 def spike_angles(vis, sigma, cy, cx, r_in, r_out, exclude=None):
@@ -1154,6 +1272,35 @@ def spike_angles(vis, sigma, cy, cx, r_in, r_out, exclude=None):
     return angles
 
 
+def refine_spike_angles(vis, sigma, cy, cx, angles, r_in, exclude=None):
+    """Refine spike directions (radians) to SPIKE_REFINE_STEP: spike_angles
+    finds them in 4-degree bins near the star, too coarse for a spike that
+    crosses the whole cutout (2 deg is 7 px at 200 px). Each is moved within
+    +/- 4 deg to where the median log brightness along the ray, from r_in to
+    the image edge, is highest (pixels in ``exclude`` left out)."""
+    H, W = vis.shape
+    lv = np.log10(1 + np.clip(vis, 0, None) / sigma)
+    r = np.arange(r_in, np.hypot(H, W), 1.0)
+    out = []
+    for a0 in angles:
+        best = (-np.inf, a0)
+        for a in a0 + np.radians(np.arange(-4.0, 4.0 + 1e-9, SPIKE_REFINE_STEP)):
+            y = np.round(cy + r * np.sin(a)).astype(int)
+            x = np.round(cx + r * np.cos(a)).astype(int)
+            ok = (y >= 0) & (y < H) & (x >= 0) & (x < W)
+            y, x = y[ok], x[ok]
+            if exclude is not None:
+                keep = ~exclude[y, x]
+                y, x = y[keep], x[keep]
+            if y.size < 10:
+                continue
+            s = np.median(lv[y, x])
+            if s > best[0]:
+                best = (s, a)
+        out.append(best[1])
+    return out
+
+
 def star_mask(shape, cy, cx, r_halo, angles, r_spike):
     """Pixels of a star's halo (disc of radius r_halo) and of its spikes
     (rays from the star along ``angles``, from r_spike outwards)."""
@@ -1168,11 +1315,16 @@ def star_mask(shape, cy, cx, r_halo, angles, r_spike):
     return m
 
 
-def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
+def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
     """Full measurement vector of one cutout.
 
     Returns (features (N_FEATURES,) float, meta (N_META,) float); features are
-    NaN where not measurable (filled later with medians).
+    NaN where not measurable (filled later with medians). A dict ``views`` is
+    filled with the maps behind the target's asymmetries, for the montages:
+    'own' (the target's pixels), 'light' (I - I_rot about the nucleus, 0 where
+    unused), 'shape' (+1 outline pixel whose rotated partner is outside the
+    outline, -1 the reverse, 0 symmetric or unused), 'outline', 'used' (the
+    pixels the asymmetry uses) and the centre 'cy', 'cx'.
     """
     f = np.full(N_FEATURES, np.nan)
     meta = np.full(N_META, np.nan)
@@ -1204,6 +1356,7 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
     if n_line:
         n_before = T['npix']
         labels[line & (labels > 0)] = labels.max() + 1
+        split_detached(labels, t, T)
         if (labels == t).sum() < 0.5 * n_before:
             return None, None
         _remeasure(vis, labels, comps, yy, xx)
@@ -1252,15 +1405,22 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
         # Spikes stand out beyond the halo, where the star's light no longer
         # fills every direction.
         r_in = max(r_h, 6 * Wf)
-        ang = spike_angles(vis, sigma, S['py'], S['px'], r_in, r_in + 20 * Wf,
-                           exclude=(labels > 0) & (labels != k)) \
+        # Other sources' bodies are left out of the spike search (a galaxy in
+        # the ring is not a spike), but not their thin parts: a spike that
+        # deblending merged into a galaxy's segment must still be found.
+        _r = TRAIL_THIN
+        _disk = np.hypot(*np.mgrid[-_r:_r + 1, -_r:_r + 1]) <= _r
+        _ex = ndimage.binary_opening((labels > 0) & (labels != k), structure=_disk)
+        ang = spike_angles(vis, sigma, S['py'], S['px'], r_in, r_in + 20 * Wf, exclude=_ex) \
             if stars[k]['snr'] >= SPIKE_SNR else []
+        ang = refine_spike_angles(vis, sigma, S['py'], S['px'], ang, r_in, exclude=_ex)
         sm_ = star_mask(vis.shape, S['py'], S['px'], r_h, ang, r_h)
         take = sm_ & (labels > 0) & (labels != k) & ~np.isin(labels, [j for j in star_like if j != k])
         # The target keeps its own centre.
         take &= np.hypot(yy - T['cy'], xx - T['cx']) > max(T['r50'], 2.0)
         labels[take] = k
     if bright:
+        split_detached(labels, t, T)
         _remeasure(vis, labels, comps, yy, xx)
         if t not in comps:
             return None, None
@@ -1328,6 +1488,12 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i):
     at = asymmetry(work, labels, t, sigma, rot, int(round(2 * T['cy'])), int(round(2 * T['cx'])),
                    r_ell=r_ell_t, r50=T['r50'])
     asym_ok = at is not None and at['excl'] <= ASYM_MAX_EXCL
+    if views is not None and at is not None:
+        v = at['valid']
+        sh = np.zeros(vis.shape, np.int8)
+        sh[v] = at['B'][v].astype(np.int8) - at['B'][at['ry'], at['rx']][v]
+        views.update(own=labels == t, light=at['R'].astype(np.float32), shape=sh, outline=at['B'], used=v,
+                     cy=at['cy'], cx=at['cx'])
     if at is not None:
         f[FI['t_excl_frac']] = at['excl']
     if asym_ok:
