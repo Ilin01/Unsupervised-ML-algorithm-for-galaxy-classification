@@ -100,7 +100,7 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
                  montage_max_workers=24, measure_ram=False, mode='full', ra_col='RA',
                  train_subset_size=None, subset_seed=42, ra_step_deg=10.0,
                  max_batch_galaxies=500_000, train_montages=True, morphology_band=None,
-                 refine_clusters=None, refine_psf_path=None):
+                 refine_clusters=None, refine_psf_path=None, refine_thresholds=None):
     """Run the unsupervised galaxy-classification pipeline.
 
     ``catalog_path`` may be one .csv/.npz file, a list/tuple of .npz files, a
@@ -131,6 +131,10 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
     refined_psf_model_<run>.npz of an earlier refine run) instead of building
     the PSF from the cutouts. Without it, if the cutouts hold too few PSF stars
     (e.g. dwarfs), the default Euclid DR1 PSF in gal_clustering/data/ is used.
+    ``refine_thresholds`` optionally overrides the class thresholds, a dict
+    with any of 'disturb_shape' (0.06), 'disturb_nsigma' (3), 'disturb_light'
+    (0.20), 'disturb_tidal' (0.005) and 'halo_reach' (-2.5); changing them
+    reuses the measurements and only redoes the classes and montages.
 
     ``morphology_band`` is the band (one of ``available_bands``) on which the
     10 global morphology parameters are measured. ``None`` (default) uses the
@@ -177,6 +181,11 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
             raise ValueError("mode='refine' needs refine_clusters: the cluster labels to refine.")
         if refine_psf_path is not None and not os.path.isfile(refine_psf_path):
             raise FileNotFoundError(f"refine_psf_path does not exist: {refine_psf_path}")
+        if refine_thresholds is not None:
+            if not isinstance(refine_thresholds, dict):
+                raise ValueError("refine_thresholds must be a dict, e.g. {'disturb_shape': 0.06}.")
+            from refine_blends import thresholds as _check_thresholds
+            _check_thresholds(refine_thresholds)       # fail now, not after Stage 9 starts
     if mode == 'train_and_predict':
         if ra_col is None:
             raise ValueError("ra_col must be set for mode='train_and_predict'.")
@@ -325,7 +334,8 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
             with stage("Stage 9: Blend / Interaction Refinement"):
                 run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threads,
                            catalog_path, id_col, available_bands, rgb_band_indices, mono_band_index,
-                           psf_path=refine_psf_path, montage_max_workers=montage_max_workers)
+                           psf_path=refine_psf_path, montage_max_workers=montage_max_workers,
+                           user_thresholds=refine_thresholds)
             obj_catalogue = None
 
         elif mode == 'full':

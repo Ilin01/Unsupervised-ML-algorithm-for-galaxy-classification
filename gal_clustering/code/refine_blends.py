@@ -94,7 +94,7 @@ import refine_measure as rm
 from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_columns
 from astropy.visualization import make_lupton_rgb
 
-VERSION = 13            # classification and montage version
+VERSION = 14            # classification and montage version
 MEASURE_VERSION = 7     # measurement version (features); unchanged: measurements are reused
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
@@ -132,6 +132,11 @@ DISTURB_TIDAL = 0.005
 # of the galaxy's half-light ellipse (feature star_halo_reach). Calibrated by
 # eye: from about -2.5 on the galaxy sits inside the halo.
 HALO_REACH = -2.5
+# The class thresholds above, by the names users set them with
+# (run_classify(refine_thresholds=...)); a change only redoes the classes.
+DEFAULT_THRESHOLDS = {'disturb_shape': DISTURB_SHAPE, 'disturb_nsigma': DISTURB_NSIGMA,
+                      'disturb_light': DISTURB_LIGHT, 'disturb_tidal': DISTURB_TIDAL,
+                      'halo_reach': HALO_REACH}
 MONTAGE_N = 300         # random galaxies shown per class
 MONTAGE_PER_PANEL = 20  # galaxies per montage panel (image)
 MONTAGE_COLS = 4        # galaxies per panel row
@@ -387,20 +392,37 @@ def measure_all(table, work_dir, path_data_dir, vis_i, red_i, psf, fwhm, threads
 # --------------------------------------------------------------------------
 # 4. Classes
 # --------------------------------------------------------------------------
-def _disturbed(score, err, tidal, light=None):
+def thresholds(user=None):
+    """DEFAULT_THRESHOLDS updated with the user's values (a dict; unknown
+    names or non-numbers raise ValueError)."""
+    th = dict(DEFAULT_THRESHOLDS)
+    for k, v in (user or {}).items():
+        if k not in th:
+            raise ValueError(f"refine_thresholds: unknown name {k!r}; use {', '.join(th)}.")
+        try:
+            th[k] = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"refine_thresholds[{k!r}] must be a number, not {v!r}.") from None
+        if not np.isfinite(th[k]):
+            raise ValueError(f"refine_thresholds[{k!r}] must be finite, not {v!r}.")
+    return th
+
+
+def _disturbed(score, err, tidal, light=None, th=None):
     """The fixed disturbance rule on one galaxy's measurements (NaN: False).
     ``light`` (x_A) is not measured for the companion; without it only the
-    shape route counts."""
+    shape route counts. ``th``: thresholds (see thresholds())."""
+    th = th or DEFAULT_THRESHOLDS
     score = np.nan_to_num(np.asarray(score, np.float64), nan=-np.inf)
     err = np.nan_to_num(np.asarray(err, np.float64), nan=np.inf)
     tidal = np.nan_to_num(np.asarray(tidal, np.float64), nan=-np.inf)
-    asym = (score >= DISTURB_SHAPE) & (score >= DISTURB_NSIGMA * err)
+    asym = (score >= th['disturb_shape']) & (score >= th['disturb_nsigma'] * err)
     if light is not None:
-        asym |= np.nan_to_num(np.asarray(light, np.float64), nan=-np.inf) >= DISTURB_LIGHT
-    return asym & (tidal >= DISTURB_TIDAL)
+        asym |= np.nan_to_num(np.asarray(light, np.float64), nan=-np.inf) >= th['disturb_light']
+    return asym & (tidal >= th['disturb_tidal'])
 
 
-def classify(F, measured):
+def classify(F, measured, th=None):
     """refined_label (index into CLASSES, -1 = not measured), refined_class,
     has_star and disturbance score of every galaxy, by fixed rules (no
     fitting, so a galaxy gets the same class whatever sample it is in).
@@ -415,15 +437,17 @@ def classify(F, measured):
     'galaxy_blend_with_star'; a galaxy inside the halo of a bright, spiked star (the star's visible halo
     reaches within HALO_REACH r50 of its half-light ellipse) is
     'in_star_halo', whatever its disturbance.
-    The disturbance score is the larger excess of the two galaxies."""
+    The disturbance score is the larger excess of the two galaxies.
+    ``th``: thresholds (see thresholds()); None = the defaults."""
+    th = th or DEFAULT_THRESHOLDS
     col = lambda n: F[:, rm.FI[n]].astype(np.float64)
     t_score, c_score = col('x_A_shape'), col('c_x_A_shape')
     star = col('n_star_like') >= 1
     gal = col('f_has_gal_comp') == 1
     target_star = col('f_target_star') == 1
-    in_halo = col('star_halo_reach') >= HALO_REACH       # NaN (no spiked star): False
-    dist_t = _disturbed(t_score, col('x_A_shape_err'), col('x_tidal_flux'), col('x_A'))
-    dist_c = gal & _disturbed(c_score, col('c_x_A_shape_err'), col('c_x_tidal_flux'))
+    in_halo = col('star_halo_reach') >= th['halo_reach']       # NaN (no spiked star): False
+    dist_t = _disturbed(t_score, col('x_A_shape_err'), col('x_tidal_flux'), col('x_A'), th=th)
+    dist_c = gal & _disturbed(c_score, col('c_x_A_shape_err'), col('c_x_tidal_flux'), th=th)
     dist = dist_t | dist_c
     known = np.isfinite(t_score) | dist_c
     base = np.where(dist, np.where(gal, 0, 1), np.where(gal, 2, 3))    # index into BASE_CLASSES
@@ -644,21 +668,23 @@ def plot_class_summary(F, label, path):
     plt.close(fig)
 
 
-def plot_disturbance(score, label, path):
+def plot_disturbance(score, label, path, th=None):
     """Distribution of the disturbance score (measured with stars removed),
-    with the fixed threshold."""
+    with the shape threshold."""
+    th = th or DEFAULT_THRESHOLDS
     sel = (label >= 0) & np.isfinite(score)
     if not sel.any():
         return
     fig, ax = plt.subplots(figsize=(8, 5))
     x = score[sel]
-    bins = np.linspace(min(np.percentile(x, 0.5), 0), max(np.percentile(x, 99.5), 2 * DISTURB_SHAPE), 120)
+    bins = np.linspace(min(np.percentile(x, 0.5), 0), max(np.percentile(x, 99.5), 2 * th['disturb_shape']), 120)
     ax.hist(x, bins=bins, color='grey', alpha=0.8)
     dist = label[sel] // 2 <= 1                       # interacting, interacting_single (+ star)
     ax.hist(x[dist], bins=bins, color='C3', alpha=0.8, label=f'disturbed ({100 * dist.mean():.1f}%)')
-    ax.axvline(DISTURB_SHAPE, color='r', ls='--',
-               label=f'threshold {DISTURB_SHAPE} (with >= {DISTURB_NSIGMA:g}x the twins\' spread '
-                     f'and tidal flux >= {DISTURB_TIDAL})')
+    ax.axvline(th['disturb_shape'], color='r', ls='--',
+               label=f"shape threshold {th['disturb_shape']:g} (with >= {th['disturb_nsigma']:g}x the twins' "
+                     f"spread; or light asymmetry >= {th['disturb_light']:g}; and tidal flux >= "
+                     f"{th['disturb_tidal']:g})")
     ax.set_xlabel('disturbance score: shape asymmetry minus that of the noise twin')
     ax.set_ylabel('galaxies')
     ax.legend()
@@ -705,9 +731,12 @@ MEASURE_KEYS = ('refine_clusters', 'source', 'n_marked', 'object_ids_sha256', 'v
 
 def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threads, catalog_path,
                id_col, available_bands, rgb_band_indices, mono_band_index, psf_path=None,
-               montage_max_workers=24):
+               montage_max_workers=24, user_thresholds=None):
     """Run the refinement on a finished run. Returns the output path.
-    ``psf_path``: optional PSF file (FITS or .npz, see ``load_psf``)."""
+    ``psf_path``: optional PSF file (FITS or .npz, see ``load_psf``).
+    ``user_thresholds``: dict overriding DEFAULT_THRESHOLDS (see thresholds());
+    changing them reuses the measurements and only redoes the classes."""
+    th = thresholds(user_thresholds)
     if not refine_clusters:
         raise ValueError("refine_clusters is empty: list the cluster labels to refine.")
     vis_i = available_bands.index('VIS') if 'VIS' in available_bands else 0
@@ -721,7 +750,7 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
     settings = {
         'version': VERSION, 'measure_version': MEASURE_VERSION, 'refine_clusters': sorted(int(c) for c in refine_clusters),
         'vis_index': vis_i, 'red_index': red_i, 'constants': _constants(),
-        'disturb_shape': DISTURB_SHAPE, 'disturb_nsigma': DISTURB_NSIGMA, 'disturb_tidal': DISTURB_TIDAL, 'halo_reach': HALO_REACH, 'path_data_dir': os.path.abspath(path_data_dir),
+        'thresholds': th, 'path_data_dir': os.path.abspath(path_data_dir),
         'psf_path': os.path.abspath(psf_path) if psf_path else None,
         'source': source, 'n_marked': n, 'object_ids_sha256': _sha(table['object_id']),
     }
@@ -745,7 +774,10 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
                 with np.load(out_path, allow_pickle=True) as d:
                     if list(d['feature_names'].astype(str)) == list(rm.FEATURE_NAMES) and \
                             np.array_equal(d['object_id'], table['object_id'].to_numpy()):
-                        reuse = (d['features'].astype(np.float64), d['refined_label'] >= 0,
+                        F_old = d['features'].astype(np.float64)
+                        # Measured = has measurements (an unmeasured cutout is all NaN),
+                        # not refined_label >= 0, which also depends on the thresholds.
+                        reuse = (F_old, np.isfinite(F_old).any(axis=1),
                                  d['companion_circles'] if 'companion_circles' in d.files else None)
                 if reuse is not None:
                     print(f"model {run_number}: the measurements in {out_path} are still valid; "
@@ -818,7 +850,8 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
 
 
     # ---- classes ----
-    label, rclass, score, has_star = classify(F, measured)
+    print(f"model {run_number}: class thresholds: " + ', '.join(f'{k}={v:g}' for k, v in th.items()))
+    label, rclass, score, has_star = classify(F, measured, th)
     for c in CLASSES + ('unmeasured',):
         k = int((rclass == c).sum())
         print(f"model {run_number}: {c}: {k} galaxies ({100 * k / max(n, 1):.1f}%)")
@@ -827,7 +860,7 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
 
     # ---- viewing aids ----
     plot_class_summary(F, label, os.path.join(path_model_dir, f'refined_class_summary_model_{run_number}.png'))
-    plot_disturbance(score, label, os.path.join(path_model_dir, f'refined_disturbance_model_{run_number}.png'))
+    plot_disturbance(score, label, os.path.join(path_model_dir, f'refined_disturbance_model_{run_number}.png'), th)
     make_montages(table, label, F, META, run_number, path_model_dir, path_data_dir,
                   rgb_band_indices, vis_i, red_i, psf, fwhm, min(threads, montage_max_workers or threads))
 

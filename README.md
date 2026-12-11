@@ -138,7 +138,7 @@ Nothing is fitted, so a galaxy gets the same class whatever sample it is in, and
    * its light or its outline is asymmetric: shape asymmetry (of the 1σ outline) ≥ 0.06 above the twins' and ≥ 3× the twins' spread, **or** light asymmetry ≥ 0.20 above the twins' (light asymmetry catches distortions inside the outline, e.g. a lopsided bulge region, and overlapping pairs whose shared outline is left out of the shape asymmetry); and
    * a coherent tidal structure (tail, plume, bridge, shell) outside its $r_{80}$ ellipse holds ≥ 0.5 % of its flux beyond what the twins show (a faint plume around a bright galaxy is clearly visible but holds little of its light).
 
-   The second condition keeps out galaxies that are irregular or clumpy all over, common among dwarfs, but show no tidal feature. A **pair** is disturbed when either galaxy is: the main galaxy companion is measured the same way against its own noise twins (a bridge or tail often lies in the companion's segment). When the target's disturbance cannot be measured (more than half of it hidden by companions) and the companion is not disturbed, the galaxy is `unmeasured` rather than counted as undisturbed.
+   These are the defaults; all five thresholds of the class rules can be set with `refine_thresholds` (above), and changing them reuses the measurements and only redoes the classes and montages. The second condition keeps out galaxies that are irregular or clumpy all over, common among dwarfs, but show no tidal feature. A **pair** is disturbed when either galaxy is: the main galaxy companion is measured the same way against its own noise twins (a bridge or tail often lies in the companion's segment). When the target's disturbance cannot be measured (more than half of it hidden by companions) and the companion is not disturbed, the galaxy is `unmeasured` rather than counted as undisturbed.
 5. **Pair measurements** for the main galaxy companion (separation, flux ratio, tidal index, bridge ratio, aligned $a_1$/$a_2$ modes, colour difference) are kept in `features` for your own selections.
 
 Measurements are written in chunks to a temporary `_refine_work_<run>/` folder, so an interrupted run resumes where it stopped; the folder is deleted at the end. A rerun with identical settings and galaxies is skipped. When only the class rules changed (same galaxies, data, PSF and measurement code), a rerun reuses the measurements stored in the refined catalogue and only redoes the classes, plots and montages, which takes minutes even for 400,000 galaxies. Expect roughly 0.1–0.5 s per galaxy and core, so use Slurm for large samples.
@@ -147,6 +147,13 @@ Measurements are written in chunks to a temporary `_refine_work_<run>/` folder, 
 mode = 'refine'
 refine_clusters = [85, 87, 88]  # clusters you labelled as blended / interacting
 refine_psf_path = None          # None: from the cutouts (default Euclid PSF if too few stars); or your PSF (FITS)
+refine_thresholds = {           # class thresholds; leave a name out (or None) for the default
+    'disturb_shape': 0.06,      # shape asymmetry above the noise twins'
+    'disturb_nsigma': 3.0,      # ... and >= this many times the twins' spread
+    'disturb_light': 0.20,      # or light asymmetry above the twins'
+    'disturb_tidal': 0.005,     # and tidal flux fraction outside r80 (always required)
+    'halo_reach': -2.5,         # in_star_halo: a spiked star's halo within this many r50
+}
 ```
 
 ---
