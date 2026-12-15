@@ -94,7 +94,7 @@ import refine_measure as rm
 from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_columns
 from astropy.visualization import make_lupton_rgb
 
-VERSION = 15            # classification and montage version
+VERSION = 16            # classification and montage version
 MEASURE_VERSION = 8     # measurement version (features); unchanged: measurements are reused
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
@@ -147,6 +147,7 @@ DEFAULT_THRESHOLDS = {'disturb_shape': DISTURB_SHAPE, 'disturb_nsigma': DISTURB_
 MONTAGE_N = 300         # random galaxies shown per class
 MONTAGE_PER_PANEL = 20  # galaxies per montage panel (image)
 MONTAGE_COLS = 4        # galaxies per panel row
+SEG_COLOUR = 'magenta'  # outline of the target's segment in the montages
 
 
 def _sha(values):
@@ -525,6 +526,8 @@ def _view_task(args):
         y0, y1, x0, x1 = 0, H, 0, W
     sl = (slice(y0, y1), slice(x0, x1))
     out['lsb'], out['lsb_max'] = _lsb_stretch(vis[sl])
+    if 'own' in views and views['own'].any():
+        out['seg'], out['seg_off'] = views['own'][sl], (y0, x0)   # the target's segment, drawn as an outline
     if 'own' in views:
         own, used = views['own'][sl], views['used'][sl]
         # Square-root stretch (sign kept), so residuals in the faint outer
@@ -573,11 +576,18 @@ def _montage_panel(path, title, df, results):
         if res is None:
             continue
         a0.imshow(res['rgb'], origin='lower')
+        if 'seg' in res:                        # the target's segment, on the RGB (whole cutout) and VIS crop
+            (oy, ox), seg = res['seg_off'], res['seg'].astype(np.float32)
+            ny, nx = seg.shape
+            a0.contour(np.arange(ox, ox + nx), np.arange(oy, oy + ny), seg, levels=[0.5],
+                       colors=SEG_COLOUR, linewidths=0.9)
         for x, y, rad, col in ((r.gx, r.gy, r.gr, 'yellow'), (r.sx, r.sy, r.sr, 'cyan')):
             if np.isfinite(x):
                 a0.add_patch(Circle((x, y), rad, fill=False, color=col, lw=1.2))
         a0.set_title(f"{r.object_id}\nlight {r.light:.2f}  shape {r.shape:.2f}", fontsize=9, loc='left')
         a1.imshow(res['lsb'], cmap='gray_r', origin='lower', vmin=0, vmax=res['lsb_max'])
+        if 'seg' in res:
+            a1.contour(res['seg'].astype(np.float32), levels=[0.5], colors=SEG_COLOUR, linewidths=0.9)
         a1.set_title('VIS faint light', fontsize=8)
         if 'light' in res:
             a2.imshow(res['light'], cmap='RdBu_r', origin='lower', vmin=-res['light_lim'], vmax=res['light_lim'])
@@ -588,7 +598,7 @@ def _montage_panel(path, title, df, results):
         a3.set_title('shape residual', fontsize=8)
     fig.suptitle(f"{title}\n"
                  "1: RGB of the cutout (star circled cyan, galaxy companion yellow).   2: VIS, faint-light stretch "
-                 "(crop around the target and its companion).\n"
+                 "(crop around the target and its companion).   Magenta: outline of the target's segment.\n"
                  "3: light residual, the image minus its 180° rotation about the nucleus (+), square-root "
                  "stretch; red = excess, blue = deficit, white = left out.\n"
                  "4: shape residual, the 1σ outline against its rotation; red = outline with no rotated partner, "
@@ -605,7 +615,7 @@ def make_montages(table, label, F, meta, run_number, path_model_dir, path_data_d
     class drawn at random (seeded), ordered by shape asymmetry, in panels
     <class>_<NN>.png of MONTAGE_PER_PANEL galaxies. Each galaxy is shown as
     its RGB cutout (star circled in cyan, galaxy companion in yellow), VIS
-    with a faint-light stretch, and the light and shape residuals behind its
+    with a faint-light stretch (both with the target's segment outlined), and the light and shape residuals behind its
     asymmetries (the target is measured again to draw them). ``meta`` None
     (an old catalogue without companion_circles) draws no circles."""
     root = os.path.join(path_model_dir, f'montage_{run_number}_refined')
