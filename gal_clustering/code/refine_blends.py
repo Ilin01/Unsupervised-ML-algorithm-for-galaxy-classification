@@ -94,7 +94,7 @@ import refine_measure as rm
 from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_columns
 from astropy.visualization import make_lupton_rgb
 
-VERSION = 14            # classification and montage version
+VERSION = 15            # classification and montage version
 MEASURE_VERSION = 8     # measurement version (features); unchanged: measurements are reused
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
@@ -121,12 +121,19 @@ CLASSES = tuple(c + sfx for c in BASE_CLASSES for sfx in ('', '_with_star')) + (
 # distortions inside the outline, and overlapping pairs whose shared outline
 # is left out). Both asymmetries are measured about the nucleus. The tidal
 # condition keeps out galaxies that are irregular or clumpy all over (common
-# among dwarfs) but show no tidal feature. See refine_measure.noise_twin.
+# among dwarfs) but show no tidal feature. A strongly asymmetric target needs
+# no tidal structure: shape asymmetry >= DISTURB_SHAPE_STRONG (and >=
+# DISTURB_NSIGMA times the twins' spread) or light asymmetry >= DISTURB_LIGHT
+# is enough on its own (lopsided galaxies whose tails are too faint to
+# detect). This route is not used for the companion, whose shape asymmetry is
+# often raised by a segment cut off at the cutout edge or by the target.
+# See refine_measure.noise_twin.
 # Calibrated by eye on Euclid galaxies of 10^7-10^12 Msun at z < 0.5.
 DISTURB_SHAPE = 0.06
 DISTURB_NSIGMA = 3.0
 DISTURB_LIGHT = 0.20
 DISTURB_TIDAL = 0.005
+DISTURB_SHAPE_STRONG = 0.15
 # A galaxy is 'in_star_halo' when the visible halo of a spiked star (peak >=
 # rm.SPIKE_SNR, halo larger than the galaxy) reaches to within this many r50
 # of the galaxy's half-light ellipse (feature star_halo_reach). Calibrated by
@@ -136,7 +143,7 @@ HALO_REACH = -2.5
 # (run_classify(refine_thresholds=...)); a change only redoes the classes.
 DEFAULT_THRESHOLDS = {'disturb_shape': DISTURB_SHAPE, 'disturb_nsigma': DISTURB_NSIGMA,
                       'disturb_light': DISTURB_LIGHT, 'disturb_tidal': DISTURB_TIDAL,
-                      'halo_reach': HALO_REACH}
+                      'disturb_shape_strong': DISTURB_SHAPE_STRONG, 'halo_reach': HALO_REACH}
 MONTAGE_N = 300         # random galaxies shown per class
 MONTAGE_PER_PANEL = 20  # galaxies per montage panel (image)
 MONTAGE_COLS = 4        # galaxies per panel row
@@ -411,14 +418,19 @@ def thresholds(user=None):
 def _disturbed(score, err, tidal, light=None, th=None):
     """The fixed disturbance rule on one galaxy's measurements (NaN: False).
     ``light`` (x_A) is not measured for the companion; without it only the
-    shape route counts. ``th``: thresholds (see thresholds())."""
+    shape route counts, and only with a tidal structure. With it (the target),
+    a strong asymmetry (shape >= disturb_shape_strong, or light >=
+    disturb_light) needs no tidal structure. ``th``: thresholds (see thresholds())."""
     th = th or DEFAULT_THRESHOLDS
     score = np.nan_to_num(np.asarray(score, np.float64), nan=-np.inf)
     err = np.nan_to_num(np.asarray(err, np.float64), nan=np.inf)
     tidal = np.nan_to_num(np.asarray(tidal, np.float64), nan=-np.inf)
     asym = (score >= th['disturb_shape']) & (score >= th['disturb_nsigma'] * err)
     if light is not None:
-        asym |= np.nan_to_num(np.asarray(light, np.float64), nan=-np.inf) >= th['disturb_light']
+        lopsided = np.nan_to_num(np.asarray(light, np.float64), nan=-np.inf) >= th['disturb_light']
+        strong = lopsided | ((score >= th['disturb_shape_strong']) & (score >= th['disturb_nsigma'] * err))
+        asym |= lopsided
+        return (asym & (tidal >= th['disturb_tidal'])) | strong
     return asym & (tidal >= th['disturb_tidal'])
 
 
@@ -683,8 +695,9 @@ def plot_disturbance(score, label, path, th=None):
     ax.hist(x[dist], bins=bins, color='C3', alpha=0.8, label=f'disturbed ({100 * dist.mean():.1f}%)')
     ax.axvline(th['disturb_shape'], color='r', ls='--',
                label=f"shape threshold {th['disturb_shape']:g} (with >= {th['disturb_nsigma']:g}x the twins' "
-                     f"spread; or light asymmetry >= {th['disturb_light']:g}; and tidal flux >= "
-                     f"{th['disturb_tidal']:g})")
+                     f"spread, and tidal flux >= {th['disturb_tidal']:g}; or target shape >= "
+                     f"{th['disturb_shape_strong']:g}; or target light asymmetry >= {th['disturb_light']:g})")
+    ax.axvline(th['disturb_shape_strong'], color='r', ls=':')
     ax.set_xlabel('disturbance score: shape asymmetry minus that of the noise twin')
     ax.set_ylabel('galaxies')
     ax.legend()
