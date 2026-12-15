@@ -70,6 +70,7 @@ DET_NPIX = 5              # minimum source area
 DEBLEND_NLEVELS = 32
 SAT_DEBLEND_CONTRAST = 0.001  # a segment holding a saturated star (or a peak above SAT_DEBLEND_SNR,
 SAT_DEBLEND_SNR = 5000.0      # e.g. a star cut by the cutout edge): its flux dwarfs any galaxy in it
+TARGET_DEBLEND_CONTRAST = 0.002  # the central segment is deblended again this finely (neighbours inside it)
 DEBLEND_CONTRAST = 0.03   # smaller = split more aggressively (0.005 cuts spiral arms into pieces)
 FRAG_MIN_NPIX = 15        # smaller components (about one PSF area), or ones whose integrated
 FRAG_MIN_SNR = 10.0       # S/N (flux / (sigma sqrt(npix))) is below this, are edge-noise fragments
@@ -120,6 +121,14 @@ SPIKE_SNR = 1000.0        # spikes are searched around stars at least this brigh
 SPIKE_CONTRAST = 0.25     # a spike: angle bin brighter than its neighbourhood by this (in log10(1 + I/sigma))
 SPIKE_HALF_WIDTH = 2.5    # spike mask half-width (px), growing by 3% of the distance from the star
 SPIKE_REFINE_STEP = 0.25  # spike directions refined to this (deg) along the whole spike
+SPIKE_SEEN_NSIGMA = 3.0   # a spike shows on the target: its axis is this many sigma (of the medians) ...
+SPIKE_SEEN_FRAC = 0.1     # ... and this fraction above the target's light just beside it
+SPIKE_FILL_STEP = 2.0     # spike visibility on the target: cross-sections this long (px) along the spike
+STAR_SIDE_HALF_ANGLE = np.radians(45.0)  # star-facing sector (star_side_beyond) and its mirror on the far side
+STAR_SIDE_MARGIN = 2.0    # px beyond the far side's extent before star-side pixels go to the star
+SPIKE_EDGE_PCT = 60.0     # the galaxy's edge under a spike: this percentile of its outline's elliptical radius away from spikes
+SPIKE_WING_WIDEN = 2.5    # a cut-off piece mostly within this many spike-mask widths of a spike is its wing
+PIECE_PEAK_NSIGMA = 1.0   # a piece cut off the target by a star's mask peaks this far (sigma) above its cut edge: another galaxy
 FRAG_PEAK_TOL = 3.0       # a companion touching a bright star whose peak is within this (px) of its
                           # point nearest the star is a piece of the star's halo or spike
 TIDAL_SMOOTH = 2.0        # Gaussian smoothing of the residual for tidal structures
@@ -550,6 +559,21 @@ def find_components(vis, mask_c, sigma, trails=None, sat=None):
                     continue
                 if sub.nlabels > 1:
                     markers[one] = np.where(sub.data[one] > 0, sub.data[one] + markers.max(), L)
+        # The central segment is split again more finely too: a small or faint
+        # neighbour holding less than DEBLEND_CONTRAST of the segment's flux is
+        # not split off by the deblending. Arm pieces and knots this makes are
+        # merged back below (shallow saddle, or a clump inside r80).
+        L = markers[H // 2, W // 2]
+        if L > 0:
+            one = markers == L
+            try:
+                sub = deblend_sources(sm, SegmentationImage(one.astype(np.int32)), npixels=DET_NPIX,
+                                      nlevels=DEBLEND_NLEVELS, contrast=TARGET_DEBLEND_CONTRAST,
+                                      progress_bar=False)
+                if sub.nlabels > 1:
+                    markers[one] = np.where(sub.data[one] > 0, sub.data[one] + markers.max(), L)
+            except Exception:
+                pass
         labels = watershed(-sm, markers=markers, mask=mask_c).astype(np.int32)
     # Target: label at the centre, else the most common label in the central 5x5 box.
     cy0, cx0 = H // 2, W // 2
@@ -1167,6 +1191,140 @@ def split_detached(labels, t, T):
             nxt += 1
 
 
+def spike_beyond_edge(labels, t, T, near):
+    """Target pixels in ``near`` (around a star's spikes) beyond the galaxy's
+    own edge: the SPIKE_EDGE_PCT percentile of the elliptical radius (target
+    T's ellipse) of the target's outline pixels away from ``near``."""
+    own = labels == t
+    out = np.zeros(labels.shape, bool)
+    rim = own & ~ndimage.binary_erosion(own) & ~near
+    if rim.sum() < 10 or not (own & near).any():
+        return out
+    yy, xx = np.nonzero(rim)
+    r_edge = np.percentile(_ell_radius(yy, xx, T['cy'], T['cx'], T['q'], T['pa']), SPIKE_EDGE_PCT)
+    yy, xx = np.nonzero(own & near)
+    m = _ell_radius(yy, xx, T['cy'], T['cx'], T['q'], T['pa']) > r_edge
+    out[yy[m], xx[m]] = True
+    return out
+
+
+def star_side_beyond(labels, t, T, near, sy, sx):
+    """Target pixels within STAR_SIDE_HALF_ANGLE of the direction from the
+    target's centre to a star at (sy, sx) that lie beyond the galaxy's extent
+    on its far side: the largest elliptical radius of the target's outline
+    pixels (away from ``near``) within the same angle of the opposite
+    direction, plus STAR_SIDE_MARGIN px."""
+    own = labels == t
+    out = np.zeros(labels.shape, bool)
+    a_s = np.arctan2(sy - T['cy'], sx - T['cx'])
+    rim = own & ~ndimage.binary_erosion(own) & ~near
+    yy, xx = np.nonzero(rim)
+    dang = np.angle(np.exp(1j * (np.arctan2(yy - T['cy'], xx - T['cx']) - a_s)))
+    far = np.abs(dang) >= np.pi - STAR_SIDE_HALF_ANGLE
+    if far.sum() < 5:
+        return out
+    r_far = _ell_radius(yy[far], xx[far], T['cy'], T['cx'], T['q'], T['pa']).max() + STAR_SIDE_MARGIN
+    yy, xx = np.nonzero(own)
+    dang = np.angle(np.exp(1j * (np.arctan2(yy - T['cy'], xx - T['cx']) - a_s)))
+    m = (np.abs(dang) <= STAR_SIDE_HALF_ANGLE) & \
+        (_ell_radius(yy, xx, T['cy'], T['cx'], T['q'], T['pa']) > r_far)
+    out[yy[m], xx[m]] = True
+    return out
+
+
+def rejoin_cut_pieces(vis, labels, t, T, cut, sigma, near_spike):
+    """After a star's halo or spikes (``cut``) were taken out of the target,
+    the pieces of it no longer connected to its peak are either the target's
+    own outskirts beyond a spike (they stay with the target: the spike band and
+    its mirror image are all that is left out) or other galaxies that
+    deblending had joined to it (they get a label of their own). A piece is
+    another galaxy if its (smoothed) light peaks inside it, more than
+    FRAG_PEAK_TOL px from the cut and by >= PIECE_PEAK_NSIGMA sigma above the
+    piece's light along the cut; the target's outskirts get brighter towards
+    the cut instead. A piece lying mostly (>= half) along a spike, within
+    SPIKE_WING_WIDEN times its mask width (``near_spike``), is the spike's
+    wing and also gets a label of its own."""
+    lab, n = ndimage.label(labels == t, structure=np.ones((3, 3)))
+    if n <= 1:
+        return
+    main = lab[int(T['py']), int(T['px'])]
+    if main == 0:
+        main = 1 + int(np.argmax(ndimage.sum(np.ones_like(lab), lab, np.arange(1, n + 1))))
+    sm = ndimage.gaussian_filter(vis, 1.5)
+    dist = ndimage.distance_transform_edt(~cut)
+    edge = ndimage.binary_dilation(cut, iterations=2)
+    nxt = labels.max() + 1
+    for j in range(1, n + 1):
+        if j == main:
+            continue
+        sel = lab == j
+        ys, xs = np.nonzero(sel)
+        k = int(np.argmax(sm[ys, xs]))
+        rim = sel & edge
+        own_peak = (dist[ys[k], xs[k]] > FRAG_PEAK_TOL and
+                    (not rim.any() or sm[ys[k], xs[k]] - np.median(sm[rim]) >= PIECE_PEAK_NSIGMA * sigma))
+        wing = near_spike[sel].mean() >= 0.5
+        if own_peak or wing or not rim.any():
+            labels[sel] = nxt
+            nxt += 1
+
+
+def spike_hidden(vis, labels, t, T, sigma, cy, cx, a, r_from):
+    """Target pixels under the spike from the star at (cy, cx) in direction
+    ``a`` (from r_from out) where the spike does not show on the target. Along
+    the spike, in cross-sections SPIKE_FILL_STEP px long, the median light on
+    the spike's axis (|perp| <= half the mask half-width) is compared with the
+    median light of the target just beside the spike (1-4 px outside the mask,
+    both sides, so a gradient across the spike cancels), both after taking out
+    the target's (T's) median light at their elliptical radius: near the
+    nucleus the spike's axis is closer to it than the pixels beside it, and
+    so brighter even without a spike. The spike shows where this excess is
+    >= SPIKE_SEEN_NSIGMA times its noise and >= SPIKE_SEEN_FRAC of the
+    target's light there; elsewhere its pixels are returned."""
+    H, W = labels.shape
+    yy, xx = np.nonzero(labels == t)
+    dy, dx = yy - cy, xx - cx
+    al = dx * np.cos(a) + dy * np.sin(a)
+    pp = np.abs(-dx * np.sin(a) + dy * np.cos(a))
+    hw = SPIKE_HALF_WIDTH + 0.03 * al
+    ok = al >= r_from
+    band = ok & (pp <= hw)
+    out = np.zeros(labels.shape, bool)
+    if not band.any():
+        return out
+    core = ok & (pp <= 0.5 * hw)
+    side = ok & (pp >= hw + 1) & (pp <= hw + 4)
+    sec = np.floor(al / SPIKE_FILL_STEP).astype(int)
+    # The target's light profile (median per elliptical-radius ring, from
+    # its pixels away from this spike).
+    ri = _ell_radius(yy, xx, T['cy'], T['cx'], T['q'], T['pa']).astype(int)
+    off = ~(ok & (pp <= hw + 4))
+    n_r = ri.max() + 1
+    cnt = np.bincount(ri[off], minlength=n_r)
+    prof = np.full(n_r, np.nan)
+    vt = vis[yy, xx]
+    for q in np.flatnonzero(cnt >= 5):
+        prof[q] = np.median(vt[off & (ri == q)])
+    good = np.isfinite(prof)
+    prof = (np.interp(np.arange(n_r), np.flatnonzero(good), prof[good]) if good.sum() >= 2
+            else np.zeros(n_r))
+    lev = prof[ri]
+    v = vt - lev
+    for j in np.unique(sec[band]):
+        inj = sec == j
+        c, sd = v[inj & core], v[inj & side]
+        if len(c) < 2 or len(sd) < 4:
+            seen = True                      # cannot tell: treat as seen (masked as before)
+        else:
+            ex = np.median(c) - np.median(sd)
+            noise = 1.25 * sigma * np.sqrt(1.0 / len(c) + 1.0 / len(sd))
+            seen = ex >= SPIKE_SEEN_NSIGMA * noise and ex >= SPIKE_SEEN_FRAC * max(np.median(lev[inj & side]), 0.0)
+        if not seen:
+            m = inj & band
+            out[yy[m], xx[m]] = True
+    return out
+
+
 def merge_star_fragments(labels, comps, t, star, yy, xx):
     """Pieces of a bright star's halo or spikes that deblending split off look
     like galaxy companions. A companion touching star ``star`` whose
@@ -1277,7 +1435,8 @@ def refine_spike_angles(vis, sigma, cy, cx, angles, r_in, exclude=None):
     finds them in 4-degree bins near the star, too coarse for a spike that
     crosses the whole cutout (2 deg is 7 px at 200 px). Each is moved within
     +/- 4 deg to where the median log brightness along the ray, from r_in to
-    the image edge, is highest (pixels in ``exclude`` left out)."""
+    the image edge, is highest (pixels in ``exclude`` and blank pixels left
+    out)."""
     H, W = vis.shape
     lv = np.log10(1 + np.clip(vis, 0, None) / sigma)
     r = np.arange(r_in, np.hypot(H, W), 1.0)
@@ -1289,9 +1448,11 @@ def refine_spike_angles(vis, sigma, cy, cx, angles, r_in, exclude=None):
             x = np.round(cx + r * np.cos(a)).astype(int)
             ok = (y >= 0) & (y < H) & (x >= 0) & (x < W)
             y, x = y[ok], x[ok]
+            # Blank cutout pixels (outside the footprint) say nothing.
+            keep = vis[y, x] != 0
             if exclude is not None:
-                keep = ~exclude[y, x]
-                y, x = y[keep], x[keep]
+                keep &= ~exclude[y, x]
+            y, x = y[keep], x[keep]
             if y.size < 10:
                 continue
             s = np.median(lv[y, x])
@@ -1301,9 +1462,10 @@ def refine_spike_angles(vis, sigma, cy, cx, angles, r_in, exclude=None):
     return out
 
 
-def star_mask(shape, cy, cx, r_halo, angles, r_spike):
+def star_mask(shape, cy, cx, r_halo, angles, r_spike, widen=1.0):
     """Pixels of a star's halo (disc of radius r_halo) and of its spikes
-    (rays from the star along ``angles``, from r_spike outwards)."""
+    (rays from the star along ``angles``, from r_spike outwards; ``widen``
+    times the usual width)."""
     yy, xx = np.indices(shape)
     dy, dx = yy - cy, xx - cx
     r = np.hypot(dy, dx)
@@ -1311,7 +1473,7 @@ def star_mask(shape, cy, cx, r_halo, angles, r_spike):
     for a in angles:
         along = dx * np.cos(a) + dy * np.sin(a)
         perp = np.abs(-dx * np.sin(a) + dy * np.cos(a))
-        m |= (along >= r_spike) & (perp <= SPIKE_HALF_WIDTH + 0.03 * along)
+        m |= (along >= r_spike) & (perp <= widen * (SPIKE_HALF_WIDTH + 0.03 * along))
     return m
 
 
@@ -1391,8 +1553,12 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
 
     # ---- bright stars: their halo and spike pieces are not galaxies, and the
     # target's pixels under their halo or spikes are left out (given to the
-    # star, so they are excluded symmetrically like any companion) ----
+    # star, so they are excluded symmetrically like any companion). Parts of
+    # the target beyond a spike stay with it (rejoin_cut_pieces). ----
     n_t0 = T['npix']
+    cut = np.zeros(vis.shape, bool)     # target pixels given to stars
+    fill_y, fill_x, fill_k = [], [], []  # target pixels under a spike crossing it, and the star
+    near_spike = np.zeros(vis.shape, bool)
     bright = sorted((k for k in star_like if stars[k]['snr'] >= HALO_SNR), key=lambda k: -comps[k]['F'])
     for k in bright:
         if k not in comps:
@@ -1418,9 +1584,39 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
         take = sm_ & (labels > 0) & (labels != k) & ~np.isin(labels, [j for j in star_like if j != k])
         # The target keeps its own centre.
         take &= np.hypot(yy - T['cy'], xx - T['cx']) > max(T['r50'], 2.0)
+        # Only where the spike stands out on the target: where the target is
+        # much brighter than the spike, the spike barely changes its light and
+        # its pixels stay as they are.
+        for a in ang:
+            take &= ~spike_hidden(vis, labels, t, T, sigma, S['py'], S['px'], a, r_h)
+        # The target's pixels under a spike that shows on it are filled from
+        # their mirror image (below) rather than cut out: cutting would cut a
+        # band through the galaxy and leave notches in its outline. Spike
+        # pieces sticking out of the galaxy have no mirror in it and are still
+        # given to the star there.
+        for a in ang:
+            fy, fx = np.nonzero(take & (labels == t) & star_mask(vis.shape, S['py'], S['px'], -1.0, [a], r_h))
+            take[fy, fx] = False
+            fill_y.append(fy); fill_x.append(fx); fill_k.append(np.full(len(fy), k))
         labels[take] = k
+        cut |= take
+        if ang:
+            ns = star_mask(vis.shape, S['py'], S['px'], -1.0, ang, r_h, widen=SPIKE_WING_WIDEN)
+            near_spike |= ns
+            # Spike light beyond the galaxy's own edge (a bright spike's
+            # wings, wider than its mask, merged into the target) goes to the
+            # star; inside the edge nothing changes.
+            beyond = spike_beyond_edge(labels, t, T, ns)
+            labels[beyond] = k
+            cut |= beyond
+        # Halo and spike light between the spikes, on the side facing the
+        # star, merged into the target: beyond the galaxy's extent on its far
+        # side it goes to the star.
+        beyond = star_side_beyond(labels, t, T, near_spike, S['py'], S['px'])
+        labels[beyond] = k
+        cut |= beyond
     if bright:
-        split_detached(labels, t, T)
+        rejoin_cut_pieces(vis, labels, t, T, cut, sigma, near_spike)
         _remeasure(vis, labels, comps, yy, xx)
         if t not in comps:
             return None, None
@@ -1478,6 +1674,33 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
         if not reach <= f[FI['star_halo_reach']]:
             f[FI['star_halo_reach']] = reach
 
+    # Target pixels under a spike that crosses it: the spike's light is
+    # replaced by the light of the mirror pixel (about the target's peak),
+    # plus noise, so the pair adds only noise to the asymmetries, as a
+    # left-out pair would, but the galaxy stays whole. A pixel whose mirror is
+    # outside the target is a piece of the spike sticking out of the galaxy and
+    # goes to the star (left out); one whose mirror is under the spike too
+    # (the spike runs through the centre) stays as it is: the segmentation
+    # inside the galaxy is not changed.
+    if fill_y:
+        fy, fx, fk = np.concatenate(fill_y), np.concatenate(fill_x), np.concatenate(fill_k)
+        ok = labels[fy, fx] == t
+        fy, fx, fk = fy[ok], fx[ok], fk[ok]
+        H, W = vis.shape
+        my, mx = 2 * T['py'] - fy, 2 * T['px'] - fx
+        inside = (my >= 0) & (my < H) & (mx >= 0) & (mx < W)
+        filled = np.zeros(vis.shape, bool)
+        filled[fy, fx] = True
+        in_t = inside.copy()
+        in_t[inside] = labels[my[inside], mx[inside]] == t
+        good = in_t.copy()
+        good[in_t] = ~filled[my[in_t], mx[in_t]]
+        rng = np.random.default_rng(zlib.crc32(vis.tobytes()))
+        work[fy[good], fx[good]] = work[my[good], mx[good]] + rng.normal(0.0, np.sqrt(2.0) * sigma, good.sum())
+        if (~in_t).any():
+            labels[fy[~in_t], fx[~in_t]] = fk[~in_t]
+            _remeasure(vis, labels, comps, yy, xx)
+            T = comps[t]
     f[FI['n_components']] = 1 + len(others)
     f[FI['n_star_like']] = len(star_like)
     f[FI['n_galaxy_comp']] = len(gal_comps)

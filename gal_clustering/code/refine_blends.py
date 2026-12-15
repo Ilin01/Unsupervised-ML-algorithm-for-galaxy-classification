@@ -95,7 +95,7 @@ from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_co
 from astropy.visualization import make_lupton_rgb
 
 VERSION = 14            # classification and montage version
-MEASURE_VERSION = 7     # measurement version (features); unchanged: measurements are reused
+MEASURE_VERSION = 8     # measurement version (features); unchanged: measurements are reused
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
 PSF_SEED = 42
