@@ -1,9 +1,8 @@
 """
 ``mode='refine'``: sort the galaxies of chosen ("marked") morphological
-clusters into nine classes: interacting pairs, disturbed single galaxies,
+clusters into eight classes: interacting pairs, disturbed single galaxies,
 galaxy blends without visible interaction and single galaxies, each split
-into "no star in the image" and "_with_star" (a star blended with it), and
-'in_star_halo' (the galaxy lies inside a bright star's halo).
+into "no star in the image" and "_with_star" (a star blended with it).
 
 It runs on a finished run in ``path_model_dir`` and never repeats Stages 1-8:
 
@@ -30,11 +29,10 @@ Steps
      interacting_single - disturbed, no galaxy companion;
      galaxy_blend       - not disturbed, with a galaxy companion;
      single             - not disturbed, no galaxy companion;
-   each with the suffix _with_star when a companion passed the star test;
-     in_star_halo       - the galaxy lies inside the halo of a bright, spiked
-                          star (takes priority over the four classes).
-   Stars do not decide the rest: their PSF model (and, for bright stars, the
-   radial halo profile) is subtracted, their pixels, halo and spikes left
+   each with the suffix _with_star when a companion passed the star test.
+   Stars do not decide the class: their PSF model (and, for bright stars, the
+   radial halo profile, and for a galaxy inside a spiked star's halo the
+   halo's remaining gradient across it) is subtracted, their pixels, halo and spikes left
    out before the disturbance is measured, and they are not galaxy
    companions.
    Disturbed: a coherent tidal structure outside r80 holds >= DISTURB_TIDAL
@@ -58,7 +56,7 @@ Steps
 Outputs (in path_model_dir)
 ---------------------------
 * final_morph_clust<run>_refined.npz - one row per marked galaxy: object_id,
-  orig_label, refined_label (0-8 in the CLASSES order, -1 = artefact: not
+  orig_label, refined_label (0-7 in the CLASSES order, -1 = artefact: not
   measurable, a trail or a spike), refined_class (the class name or 'artefact'),
   has_star (a star blended with the galaxy), disturbance_score (x_A_shape),
   features (float32, n_galaxies x n_features), feature_names,
@@ -95,8 +93,8 @@ import refine_measure as rm
 from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_columns
 from astropy.visualization import make_lupton_rgb
 
-VERSION = 18            # classification and montage version
-MEASURE_VERSION = 10    # measurement version (features); unchanged: measurements are reused
+VERSION = 19            # classification and montage version
+MEASURE_VERSION = 11    # measurement version (features); unchanged: measurements are reused
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
 PSF_SEED = 42
@@ -108,11 +106,10 @@ DEFAULT_PSF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 
 # ---- the classes, in refined_label order ----
 BASE_CLASSES = ('interacting', 'interacting_single', 'galaxy_blend', 'single')
-CLASSES = tuple(c + sfx for c in BASE_CLASSES for sfx in ('', '_with_star')) + ('in_star_halo',)
+CLASSES = tuple(c + sfx for c in BASE_CLASSES for sfx in ('', '_with_star'))
 ARTEFACT = 'artefact'   # refined_label -1: not measurable (a satellite trail or a diffraction spike, not a galaxy)
-# 'in_star_halo': the galaxy lies inside the halo of a bright, spiked star, so
-# its disturbance cannot be judged. A cutout whose central object is itself a
-# star (f_target_star) goes to galaxy_blend_with_star.
+# A cutout whose central object is itself a star (f_target_star) goes to
+# galaxy_blend_with_star.
 # A galaxy is disturbed when a coherent tidal structure (tail, plume, bridge,
 # shell) lies outside its r80 ellipse, holding >= DISTURB_TIDAL of its flux
 # beyond what its symmetric noise twins show (x_tidal_flux), AND either
@@ -136,16 +133,11 @@ DISTURB_NSIGMA = 3.0
 DISTURB_LIGHT = 0.20
 DISTURB_TIDAL = 0.005
 DISTURB_SHAPE_STRONG = 0.15
-# A galaxy is 'in_star_halo' when the visible halo of a spiked star (peak >=
-# rm.SPIKE_SNR, halo larger than the galaxy) reaches to within this many r50
-# of the galaxy's half-light ellipse (feature star_halo_reach). Calibrated by
-# eye: from about -2.5 on the galaxy sits inside the halo.
-HALO_REACH = -2.5
 # The class thresholds above, by the names users set them with
 # (run_classify(refine_thresholds=...)); a change only redoes the classes.
 DEFAULT_THRESHOLDS = {'disturb_shape': DISTURB_SHAPE, 'disturb_nsigma': DISTURB_NSIGMA,
                       'disturb_light': DISTURB_LIGHT, 'disturb_tidal': DISTURB_TIDAL,
-                      'disturb_shape_strong': DISTURB_SHAPE_STRONG, 'halo_reach': HALO_REACH}
+                      'disturb_shape_strong': DISTURB_SHAPE_STRONG}
 MONTAGE_N = 300         # random galaxies shown per class
 MONTAGE_PER_PANEL = 20  # galaxies per montage panel (image)
 MONTAGE_COLS = 4        # galaxies per panel row
@@ -451,9 +443,7 @@ def classify(F, measured, th=None):
     small, the target a trail, or the target lost to a star's mask), and no
     disturbed companion, the detection is an 'artefact' (in practice a
     satellite trail or a diffraction spike, not a galaxy). A cutout whose central object is itself a star is
-    'galaxy_blend_with_star'; a galaxy inside the halo of a bright, spiked star (the star's visible halo
-    reaches within HALO_REACH r50 of its half-light ellipse) is
-    'in_star_halo', whatever its disturbance.
+    'galaxy_blend_with_star'.
     The disturbance score is the larger excess of the two galaxies.
     ``th``: thresholds (see thresholds()); None = the defaults."""
     th = th or DEFAULT_THRESHOLDS
@@ -462,21 +452,18 @@ def classify(F, measured, th=None):
     star = col('n_star_like') >= 1
     gal = col('f_has_gal_comp') == 1
     target_star = col('f_target_star') == 1
-    in_halo = col('star_halo_reach') >= th['halo_reach']       # NaN (no spiked star): False
     dist_t = _disturbed(t_score, col('x_A_shape_err'), col('x_tidal_flux'), col('x_A'), th=th)
     dist_c = gal & _disturbed(c_score, col('c_x_A_shape_err'), col('c_x_tidal_flux'), th=th)
     dist = dist_t | dist_c
     known = np.isfinite(t_score) | dist_c
     base = np.where(dist, np.where(gal, 0, 1), np.where(gal, 2, 3))    # index into BASE_CLASSES
     label = np.where(measured & known, 2 * base + star, -1).astype(np.int32)
-    label[measured & in_halo] = CLASSES.index('in_star_halo')
     label[measured & target_star] = CLASSES.index('galaxy_blend_with_star')
     cls = np.array([CLASSES[l] if l >= 0 else ARTEFACT for l in label], dtype='<U32')
     score = np.where(gal & np.isfinite(c_score), np.fmax(t_score, c_score), t_score)
     score[label < 0] = np.nan
     score[measured & target_star] = np.nan
-    has_star = (((label >= 0) & (label < CLASSES.index('in_star_halo')) & star)
-                | (label == CLASSES.index('in_star_halo')) | (measured & target_star))
+    has_star = ((label >= 0) & star) | (measured & target_star)
     return label, cls, score, has_star
 
 
@@ -628,8 +615,7 @@ def make_montages(table, label, F, meta, run_number, path_model_dir, path_data_d
     if meta is None:
         meta = np.full((len(df), rm.N_META), np.nan)
     lab = np.maximum(label, 0)
-    has_star = (((label >= 0) & (label < CLASSES.index('in_star_halo')) & (lab % 2 == 1))
-                | (label == CLASSES.index('in_star_halo')))
+    has_star = (label >= 0) & (lab % 2 == 1)
     has_gal = (label >= 0) & np.isin(lab // 2, [0, 2])        # interacting, galaxy_blend
     for pre, cols, keep in (('s', (0, 1, 2), has_star), ('g', (3, 4, 5), has_gal)):
         df[pre + 'x'] = np.where(keep, meta[:, cols[0]], np.nan)

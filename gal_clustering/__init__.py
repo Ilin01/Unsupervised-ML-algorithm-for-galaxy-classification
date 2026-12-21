@@ -121,10 +121,9 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
     ``mode='refine'`` runs only the refinement step on a finished run in
     ``path_model_dir`` (made with 'full' or 'train_and_predict'): the galaxies
     of the clusters listed in ``refine_clusters`` are measured again and sorted
-    into nine classes (interacting, interacting_single, galaxy_blend, single,
+    into eight classes (interacting, interacting_single, galaxy_blend, single,
     each also as <class>_with_star when a star is blended in, or when the
-    central object is itself a star (galaxy_blend_with_star); in_star_halo
-    when the galaxy lies inside a bright star's halo) by fixed rules, written to
+    central object is itself a star (galaxy_blend_with_star)) by fixed rules, written to
     ``final_morph_clust<run>_refined.npz`` (see ``code/refine_blends.py``).
     ``refine_psf_path`` optionally gives your own PSF file (FITS, one image
     extension per band named by EXTNAME, or a cube; or the
@@ -133,7 +132,7 @@ def run_classify(path_model_dir=None, path_data_dir=None, catalog_path=None,
     (e.g. dwarfs), the default Euclid DR1 PSF in gal_clustering/data/ is used.
     ``refine_thresholds`` optionally overrides the class thresholds, a dict
     with any of 'disturb_shape' (0.06), 'disturb_nsigma' (3), 'disturb_light'
-    (0.20), 'disturb_tidal' (0.005) and 'halo_reach' (-2.5); changing them
+    (0.20), 'disturb_tidal' (0.005) and 'disturb_shape_strong' (0.15); changing them
     reuses the measurements and only redoes the classes and montages.
 
     ``morphology_band`` is the band (one of ``available_bands``) on which the

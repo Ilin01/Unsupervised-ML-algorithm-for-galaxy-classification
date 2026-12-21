@@ -117,6 +117,8 @@ TARGET_STAR_SNR_UNSAT = 20000.0  # ... or an unresolved point source this bright
 HALO_SNR = 100.0          # stars at least this bright (peak / sigma) get their halo and spikes masked
 HALO_LEVEL = 2.0          # halo radius: where the 20th percentile of the light around the star drops below this (sigma)
 HALO_END_RINGS = 3        # ... for this many 1-px rings in a row (a blank image border near the star fills small rings)
+HALO_RING_FILL = 0.8      # halo profile: a ring's median is measured only where this fraction is inside the mask
+HALO_FIT_RINGS = 8        # ... and beyond, a power law fitted to the outer this many measured rings
 SPIKE_SNR = 1000.0        # spikes are searched around stars at least this bright
 SPIKE_CONTRAST = 0.25     # a spike: angle bin brighter than its neighbourhood by this (in log10(1 + I/sigma))
 SPIKE_HALF_WIDTH = 2.5    # spike mask half-width (px), growing by 3% of the distance from the star
@@ -1418,6 +1420,74 @@ def halo_radius(vis, cy, cx, sigma, r_max, pct=20, level=HALO_LEVEL, keep=None):
     return float(r_max - tail + 1) if tail else float(r_max)
 
 
+def halo_profile(vis, labels, k, cy, cx, n_r, sigma):
+    """Radial light profile (per 1-px ring, radii 0..n_r-1) of the halo of
+    star k at (cy, cx), from the pixels that belong to no other source (the
+    star's own segment and the background), so galaxies and spikes barely
+    move it. The cutouts are blank (0) below the 1-sigma mask, so a ring's
+    median is only measured where at least HALO_RING_FILL of its pixels are
+    inside the mask; further out (where the halo has sunk below 1 sigma but
+    still lifts the light of a galaxy) the profile is a power law fitted to
+    the outer HALO_FIT_RINGS measured rings. Without enough measured rings,
+    the plain ring medians are used."""
+    H, W = vis.shape
+    yy, xx = np.indices(vis.shape)
+    ri = np.hypot(yy - cy, xx - cx).astype(int)
+    free = ((labels == 0) | (labels == k)) & (ri < n_r)
+    r_f, v_f, in_f = ri[free], vis[free], (labels[free] == k)
+    o = np.argsort(r_f, kind='stable')
+    r_f, v_f, in_f = r_f[o], v_f[o], in_f[o]
+    edges = np.searchsorted(r_f, np.arange(n_r + 1))
+    prof = np.zeros(n_r)
+    good = np.zeros(n_r, bool)
+    for q in range(n_r):
+        v, m = v_f[edges[q]:edges[q + 1]], in_f[edges[q]:edges[q + 1]]
+        if v.size < 8:
+            continue
+        prof[q] = max(np.median(v), 0.0)
+        good[q] = m.mean() >= HALO_RING_FILL and prof[q] > 0
+    qs = np.flatnonzero(good & (np.arange(n_r) >= 3))
+    if len(qs) >= 3:
+        fit = qs[-HALO_FIT_RINGS:]
+        slope, icpt = np.polyfit(np.log(fit), np.log(prof[fit]), 1)
+        slope = min(slope, -1.0)                 # a halo fades at least as 1/r
+        q_last = qs[-1]
+        rr = np.arange(q_last + 1, n_r)
+        prof[q_last + 1:] = np.exp(icpt) * rr.astype(float) ** slope
+    return prof
+
+
+def remove_halo_gradient(work, labels, t, T, sy, sx):
+    """What is left of a bright star's halo across a galaxy inside it is a
+    gradient towards the star; rotated by 180 degrees it leaves a dipole
+    (brighter on the star side) that the radial profile cannot remove where
+    the cutout is blank below 1 sigma. Fit the odd part of the target's light
+    about its nucleus c (the centre the asymmetries use; the light centroid
+    is pulled towards the star by the halo itself), I - I_rot =
+    2 a (u . (x - c)), with u the unit vector towards the star, over the
+    pixel pairs inside the target, and subtract a (u . (x - c)) when a > 0
+    (star side brighter). In place."""
+    own = labels == t
+    ys, xs = np.nonzero(own)
+    c2y, c2x = nucleus_centre(work, labels, t, int(round(2 * T['cy'])), int(round(2 * T['cx'])), r50=T['r50'])
+    cy, cx = c2y / 2.0, c2x / 2.0
+    d = np.hypot(sy - cy, sx - cx)
+    if d <= 0 or len(ys) < 20:
+        return
+    uy, ux = (sy - cy) / d, (sx - cx) / d
+    H, W = work.shape
+    ry, rx = c2y - ys, c2x - xs
+    ok = (ry >= 0) & (ry < H) & (rx >= 0) & (rx < W)
+    ok[ok] = own[ry[ok], rx[ok]]
+    if ok.sum() < 20:
+        return
+    p = (ys[ok] - cy) * uy + (xs[ok] - cx) * ux
+    D = work[ys[ok], xs[ok]] - work[ry[ok], rx[ok]]
+    a = (p * D).sum() / max(2 * (p * p).sum(), 1e-12)
+    if a > 0:
+        work[ys, xs] -= a * ((ys - cy) * uy + (xs - cx) * ux)
+
+
 def spike_angles(vis, sigma, cy, cx, r_in, r_out, exclude=None):
     """Directions (radians) of the diffraction spikes of a bright star: angle
     bins (4 deg) between r_in and r_out whose mean log brightness exceeds that
@@ -1686,21 +1756,14 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
         work[ys, xs] = np.where(region, work[ys, xs] - sub, work[ys, xs])
     # A bright star's halo reaches far beyond the PSF model: its smooth light
     # gradient across a galaxy looks like asymmetry. Subtract the star's
-    # radial median profile (median per 1-px annulus of the pixels not in
-    # other sources, so galaxies and spikes barely move it) from the other
-    # sources' pixels.
+    # radial halo profile (halo_profile) from the other sources' pixels.
     for k in [k for k in bright if k in comps]:
         S = comps[k]
         r = np.hypot(yy - S['py'], xx - S['px'])
         r_max = np.hypot(S['py'] - T['cy'], S['px'] - T['cx']) + 2 * T['r80']
         ri = r.astype(int)
-        bg = ((labels == 0) | (labels == k)) & (ri <= r_max)
         n_r = int(r_max) + 1
-        prof = np.zeros(n_r)
-        for q in range(n_r):
-            v = vis[bg & (ri == q)]
-            if v.size >= 8:
-                prof[q] = max(np.median(v), 0.0)
+        prof = halo_profile(vis, labels, k, S['py'], S['px'], n_r, sigma)
         r0 = PSF_HALF if stars[k]['model'] is not None else 0
         region = (labels != 0) & (labels != k) & (r > r0) & (ri < n_r)
         work[region] -= prof[ri[region]]
@@ -1714,6 +1777,7 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
             continue
         if not reach <= f[FI['star_halo_reach']]:
             f[FI['star_halo_reach']] = reach
+        remove_halo_gradient(work, labels, t, T, S['py'], S['px'])
 
     # Target pixels under a spike that crosses it: the spike's light is
     # replaced by the light of the mirror pixel (about the target's peak),
