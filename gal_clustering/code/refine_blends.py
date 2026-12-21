@@ -47,8 +47,9 @@ Steps
    counts. Measured against the twin, noise and the ragged 1-sigma
    mask edge do not count, so the rule holds for small, faint galaxies
    (dwarfs, distant galaxies) as for large, bright ones. A pair is disturbed
-   when either galaxy is (the companion measured against its own twins); a
-   galaxy whose disturbance cannot be measured is 'unmeasured'.
+   when either galaxy is (the companion measured against its own twins). A
+   detection that cannot be measured is an 'artefact': in practice a
+   satellite trail or a bright star's diffraction spike, not a galaxy.
 5. Write the single data product and the viewing aids, then delete the work
    folder. When only the class rules changed (same marked galaxies, data,
    PSF and measurement code), a rerun reuses the measurements saved in the
@@ -57,8 +58,8 @@ Steps
 Outputs (in path_model_dir)
 ---------------------------
 * final_morph_clust<run>_refined.npz - one row per marked galaxy: object_id,
-  orig_label, refined_label (0-8 in the CLASSES order, -1 = cutout too
-  small or disturbance not measurable), refined_class (the class name or 'unmeasured'),
+  orig_label, refined_label (0-8 in the CLASSES order, -1 = artefact: not
+  measurable, a trail or a spike), refined_class (the class name or 'artefact'),
   has_star (a star blended with the galaxy), disturbance_score (x_A_shape),
   features (float32, n_galaxies x n_features), feature_names,
   companion_circles (x, y, r of the star and of the galaxy companion, for
@@ -94,7 +95,7 @@ import refine_measure as rm
 from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_columns
 from astropy.visualization import make_lupton_rgb
 
-VERSION = 17            # classification and montage version
+VERSION = 18            # classification and montage version
 MEASURE_VERSION = 10    # measurement version (features); unchanged: measurements are reused
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
@@ -108,6 +109,7 @@ DEFAULT_PSF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 # ---- the classes, in refined_label order ----
 BASE_CLASSES = ('interacting', 'interacting_single', 'galaxy_blend', 'single')
 CLASSES = tuple(c + sfx for c in BASE_CLASSES for sfx in ('', '_with_star')) + ('in_star_halo',)
+ARTEFACT = 'artefact'   # refined_label -1: not measurable (a satellite trail or a diffraction spike, not a galaxy)
 # 'in_star_halo': the galaxy lies inside the halo of a bright, spiked star, so
 # its disturbance cannot be judged. A cutout whose central object is itself a
 # star (f_target_star) goes to galaxy_blend_with_star.
@@ -447,7 +449,8 @@ def classify(F, measured, th=None):
     galaxy's segment). When the disturbance cannot be measured (fewer than
     10 usable pixel pairs, or the cutout could not be measured at all: too
     small, the target a trail, or the target lost to a star's mask), and no
-    disturbed companion, the galaxy is 'unmeasured'. A cutout whose central object is itself a star is
+    disturbed companion, the detection is an 'artefact' (in practice a
+    satellite trail or a diffraction spike, not a galaxy). A cutout whose central object is itself a star is
     'galaxy_blend_with_star'; a galaxy inside the halo of a bright, spiked star (the star's visible halo
     reaches within HALO_REACH r50 of its half-light ellipse) is
     'in_star_halo', whatever its disturbance.
@@ -468,7 +471,7 @@ def classify(F, measured, th=None):
     label = np.where(measured & known, 2 * base + star, -1).astype(np.int32)
     label[measured & in_halo] = CLASSES.index('in_star_halo')
     label[measured & target_star] = CLASSES.index('galaxy_blend_with_star')
-    cls = np.array([CLASSES[l] if l >= 0 else 'unmeasured' for l in label], dtype='<U32')
+    cls = np.array([CLASSES[l] if l >= 0 else ARTEFACT for l in label], dtype='<U32')
     score = np.where(gal & np.isfinite(c_score), np.fmax(t_score, c_score), t_score)
     score[label < 0] = np.nan
     score[measured & target_star] = np.nan
@@ -799,7 +802,7 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
                     if list(d['feature_names'].astype(str)) == list(rm.FEATURE_NAMES) and \
                             np.array_equal(d['object_id'], table['object_id'].to_numpy()):
                         F_old = d['features'].astype(np.float64)
-                        # Measured = has measurements (an unmeasured cutout is all NaN),
+                        # Measured = has measurements (an artefact's cutout is all NaN),
                         # not refined_label >= 0, which also depends on the thresholds.
                         reuse = (F_old, np.isfinite(F_old).any(axis=1),
                                  d['companion_circles'] if 'companion_circles' in d.files else None)
@@ -876,7 +879,7 @@ def run_refine(path_model_dir, path_data_dir, run_number, refine_clusters, threa
     # ---- classes ----
     print(f"model {run_number}: class thresholds: " + ', '.join(f'{k}={v:g}' for k, v in th.items()))
     label, rclass, score, has_star = classify(F, measured, th)
-    for c in CLASSES + ('unmeasured',):
+    for c in CLASSES + (ARTEFACT,):
         k = int((rclass == c).sum())
         print(f"model {run_number}: {c}: {k} galaxies ({100 * k / max(n, 1):.1f}%)")
     print(f"model {run_number}: with a star blended in: {int(has_star.sum())} galaxies "
