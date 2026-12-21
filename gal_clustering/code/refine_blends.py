@@ -94,8 +94,8 @@ import refine_measure as rm
 from catalogue_io import resolve_catalog_paths, _read_table, gather_catalogue_columns
 from astropy.visualization import make_lupton_rgb
 
-VERSION = 16            # classification and montage version
-MEASURE_VERSION = 8     # measurement version (features); unchanged: measurements are reused
+VERSION = 17            # classification and montage version
+MEASURE_VERSION = 9     # measurement version (features); unchanged: measurements are reused
 CHUNK = 2000            # galaxies per resumable work chunk
 PSF_SAMPLE = 30000      # galaxies searched for PSF stars
 PSF_SEED = 42
@@ -444,9 +444,10 @@ def classify(F, measured, th=None):
     without the stars; a star only adds the _with_star suffix. A pair is
     disturbed when either galaxy is (the target, or its galaxy companion
     measured against its own noise twin: a bridge or tail can lie in either
-    galaxy's segment). When the disturbance cannot be measured (the target
-    mostly hidden by companions, and no disturbed companion) the galaxy is
-    'unmeasured'. A cutout whose central object is itself a star is
+    galaxy's segment). When the disturbance cannot be measured (fewer than
+    10 usable pixel pairs, or the cutout could not be measured at all: too
+    small, the target a trail, or the target lost to a star's mask), and no
+    disturbed companion, the galaxy is 'unmeasured'. A cutout whose central object is itself a star is
     'galaxy_blend_with_star'; a galaxy inside the halo of a bright, spiked star (the star's visible halo
     reaches within HALO_REACH r50 of its half-light ellipse) is
     'in_star_halo', whatever its disturbance.

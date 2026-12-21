@@ -135,7 +135,6 @@ TIDAL_SMOOTH = 2.0        # Gaussian smoothing of the residual for tidal structu
 TIDAL_NSIGMA = 3.0
 TIDAL_MIN_AREA = 20       # px, and at least TIDAL_MIN_FRAC of the target area
 TIDAL_MIN_FRAC = 0.02
-ASYM_MAX_EXCL = 0.5       # asymmetries unreliable if more of the target is excluded
 SHAPE_SMOOTH = 1.0        # shape asymmetry: outline of the target's light smoothed by this (px) ...
 SHAPE_LEVEL = 0.7         # ... at this many sigma: 1-px noise tendrils of the 1-sigma mask fall below
                           # it (~0.4 sigma after smoothing), tails >= 2 px wide at >= 1 sigma stay
@@ -1710,7 +1709,11 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
     r_ell_t = _ell_radius(yy, xx, T['cy'], T['cx'], T['q'], T['pa'])
     at = asymmetry(work, labels, t, sigma, rot, int(round(2 * T['cy'])), int(round(2 * T['cx'])),
                    r_ell=r_ell_t, r50=T['r50'])
-    asym_ok = at is not None and at['excl'] <= ASYM_MAX_EXCL
+    # Measured however much of the target is left out: in an overlapping pair
+    # the companion and its mirror image often hide more than half of it, and
+    # the rest still shows whether it is disturbed (t_excl_frac keeps the
+    # fraction left out).
+    asym_ok = at is not None
     if views is not None and at is not None:
         v = at['valid']
         sh = np.zeros(vis.shape, np.int8)
@@ -1786,7 +1789,7 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
         r_ell_c = _ell_radius(yy, xx, C['cy'], C['cx'], C['q'], C['pa'])
         ac = asymmetry(work, labels, kp, sigma, rot, int(round(2 * C['cy'])), int(round(2 * C['cx'])),
                        r_ell=r_ell_c, r50=C['r50'])
-        if ac is not None and ac['excl'] <= ASYM_MAX_EXCL:
+        if ac is not None:
             # The companion's own disturbance, against its own noise twin.
             tdc = tidal_structures(ac, r_ell_c, C['r80'], C['r50'], sigma, C['F'], C['npix'])
             twc, twc_sd = noise_twin(work, labels, kp, ac, sigma, rot, r_ell_c, C,
@@ -1801,9 +1804,8 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
             a1_al.append(b1 * np.cos(q1 - phi_t))
             a2_al.append(b2 * np.cos(2 * (q2 - phi_t)))
             sh_par.append(float(shc @ -u))
-            if ac['excl'] <= ASYM_MAX_EXCL:
-                A_list.append(ac['A'])
-                As_list.append(ac['A_shape'])
+            A_list.append(ac['A'])
+            As_list.append(ac['A_shape'])
         if a1_al:
             f[FI['p_a1_align']] = max(a1_al)
             f[FI['p_a2_align']] = max(a2_al)
