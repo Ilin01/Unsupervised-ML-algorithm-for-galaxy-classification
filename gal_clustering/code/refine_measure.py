@@ -128,6 +128,9 @@ STAR_SIDE_HALF_ANGLE = np.radians(45.0)  # star-facing sector (star_side_beyond)
 STAR_SIDE_MARGIN = 2.0    # px beyond the far side's extent before star-side pixels go to the star
 SPIKE_EDGE_PCT = 60.0     # the galaxy's edge under a spike: this percentile of its outline's elliptical radius away from spikes
 SPIKE_WING_WIDEN = 2.5    # a cut-off piece mostly within this many spike-mask widths of a spike is its wing
+TRAIL_CENTRE_TOL = 6.0    # px: with a trail painted out, the target must reach this close to the cutout centre
+TRAIL_PAINT_WIDEN = 2.0   # px added on each side of a trail's measured width when it is painted out (its faint wings)
+TRAIL_PAINT_GAP = 1.5     # px beyond the painted band where the light painted under it is taken from
 PIECE_PEAK_NSIGMA = 1.0   # a piece cut off the target by a star's mask peaks this far (sigma) above its cut edge: another galaxy
 FRAG_PEAK_TOL = 3.0       # a companion touching a bright star whose peak is within this (px) of its
                           # point nearest the star is a piece of the star's halo or spike
@@ -477,17 +480,18 @@ def trail_lines(vis, mask_c, sigma):
     across <= 2 px) and evenly bright along its length (a galaxy peaks in the
     middle) is a trail, unless its line passes a very bright peak (a star's
     diffraction spike). Returns a map of the pixels along each trail's line,
-    across the whole cutout, and the number of trails."""
+    across the whole cutout, the number of trails and each trail's line
+    (cy, cx, uy, ux, half_width)."""
     H, W = vis.shape
     disk = np.hypot(*np.mgrid[-TRAIL_THIN:TRAIL_THIN + 1, -TRAIL_THIN:TRAIL_THIN + 1]) <= TRAIL_THIN
     thin = mask_c & ~ndimage.binary_opening(mask_c, structure=disk)
     lab, n = ndimage.label(thin, structure=np.ones((3, 3)))
     line = np.zeros(vis.shape, bool)
     if n == 0:
-        return line, 0
+        return line, 0, []
     yy, xx = np.indices(vis.shape)
     bright = np.argwhere(vis >= SPIKE_SNR * sigma)
-    n_tr = 0
+    n_tr, geom = 0, []
     for j, sl in enumerate(ndimage.find_objects(lab), start=1):
         if max(sl[0].stop - sl[0].start, sl[1].stop - sl[1].start) < TRAIL_MIN_LEN:
             continue
@@ -517,7 +521,43 @@ def trail_lines(vis, mask_c, sigma):
         half_w = np.percentile(np.abs(perp), 95) + 1.5
         line |= np.abs(-(yy - cy) * ux + (xx - cx) * uy) <= half_w
         n_tr += 1
-    return line & mask_c, n_tr
+        geom.append((cy, cx, uy, ux, half_w))
+    return line & mask_c, n_tr, geom
+
+
+def paint_out_trails(vis, geom, sigma):
+    """Replace the pixels under each trail (widened by TRAIL_PAINT_WIDEN for
+    its faint wings) by the mean of the image just beyond it on its two sides
+    (along the perpendicular), so the galaxy's own light bridges the trail
+    and the background (0 outside the mask) stays background. In place.
+    Returns the painted pixels and those of them to drop from the mask: a
+    painted pixel stays in it only where the light on both sides is above
+    the 1-sigma mask level (inside a source), so no stub of the trail is
+    left sticking out of the galaxy's edge."""
+    yy, xx = np.indices(vis.shape)
+    H, W = vis.shape
+    painted = np.zeros(vis.shape, bool)
+    drop = np.zeros(vis.shape, bool)
+    for cy, cx, uy, ux, hw in geom:
+        hw = hw + TRAIL_PAINT_WIDEN
+        perp = -(yy - cy) * ux + (xx - cx) * uy
+        band = np.abs(perp) <= hw
+        Y, X = np.nonzero(band)
+        p = perp[band]
+        vals, cnt, lo = np.zeros(len(Y)), np.zeros(len(Y)), np.full(len(Y), np.inf)
+        src = vis.copy()
+        for side in (-1.0, 1.0):
+            d = side * (hw + TRAIL_PAINT_GAP) - p          # move along the normal (-ux, uy)
+            sy, sx = Y - d * ux, X + d * uy
+            ok = (sy >= 0) & (sy <= H - 1) & (sx >= 0) & (sx <= W - 1)
+            v = ndimage.map_coordinates(src, [np.clip(sy, 0, H - 1), np.clip(sx, 0, W - 1)], order=1)
+            vals += np.where(ok, v, 0.0)
+            cnt += ok
+            lo = np.minimum(lo, np.where(ok, v, 0.0))
+        vis[Y, X] = np.where(cnt > 0, vals / np.maximum(cnt, 1), 0.0)
+        painted |= band
+        drop[Y[lo < sigma], X[lo < sigma]] = True
+    return painted, drop
 
 
 def find_components(vis, mask_c, sigma, trails=None, sat=None):
@@ -846,6 +886,8 @@ def nucleus_centre(img, labels, own, c2y0, c2x0, r50=None):
     lab, _ = ndimage.label(own_m & (sm >= 0.9 * sm[py, px]))
     core = lab == lab[py, px]
     w = sm[core]
+    if not w.sum() > 0:                         # no positive light around the peak
+        return c2y0, c2x0
     cy, cx = (w * yy[core]).sum() / w.sum(), (w * xx[core]).sum() / w.sum()
     c2y, c2x = int(round(2 * cy)), int(round(2 * cx))
     # Refine within +/- 1 px to where the bulge itself (light within
@@ -1172,22 +1214,13 @@ def _remeasure(vis, labels, comps, yy, xx):
         comps[k].update(F=F, cy=cy, cx=cx, q=q, pa=pa, r50=r50, r80=r80, npix=int(sel.sum()))
 
 
-def split_detached(labels, t, T):
-    """After trail or spike pixels were taken out of the target, the pieces
-    of it no longer connected to its peak (other galaxies that deblending
-    had joined to it along the trail or spike) get a label of their own, so
-    they are left out of its measurements like any other source."""
-    lab, n = ndimage.label(labels == t, structure=np.ones((3, 3)))
-    if n <= 1:
-        return
-    main = lab[int(T['py']), int(T['px'])]
-    if main == 0:
-        main = 1 + int(np.argmax(ndimage.sum(np.ones_like(lab), lab, np.arange(1, n + 1))))
-    nxt = labels.max() + 1
-    for j in range(1, n + 1):
-        if j != main:
-            labels[lab == j] = nxt
-            nxt += 1
+def _trail_shaped(sel):
+    """A very thin (axis ratio < TRAIL_Q_MAX), long (>= TRAIL_MIN_LEN) set of pixels."""
+    Y, X = np.nonzero(sel)
+    if len(Y) < 20:
+        return False
+    ev = np.linalg.eigvalsh(np.cov(np.vstack([Y, X]).astype(float)))
+    return bool(ev[1] > 0 and np.sqrt(max(ev[0], 0) / ev[1]) < TRAIL_Q_MAX and 4 * np.sqrt(ev[1]) >= TRAIL_MIN_LEN)
 
 
 def spike_beyond_edge(labels, t, T, near):
@@ -1499,30 +1532,39 @@ def measure_galaxy(imgs, psf, psf_fwhm, vis_i, red_i, views=None):
     sat = fill_saturated(imgs, vis_i, mask_c, sigma)      # in place: vis is imgs[vis_i]
     f[FI['n_sat_cores']] = ndimage.label(sat)[1]
     trails = []
-    labels, comps, t = find_components(vis, mask_c, sigma, trails, sat)
+    yy, xx = np.indices(vis.shape)
+    H0, W0 = vis.shape
+    # ---- trails touching or crossing sources. The image is split into
+    # components with the trails painted out (each trail pixel gets the light
+    # just beyond the trail on its two sides, and leaves the mask unless both
+    # sides are above the 1-sigma mask level), so a galaxy is not split along
+    # a trail. The measurements use the real image, with the trail's pixels
+    # given a label of their own (left out symmetrically, like any
+    # companion): painted light is not the galaxy's own and would add
+    # asymmetry. ----
+    _, n_line, geom = trail_lines(vis, mask_c, sigma)
+    vis_seg = vis
+    if n_line:
+        vis_seg = vis.copy()
+        painted, drop = paint_out_trails(vis_seg, geom, sigma)
+        trail_px = painted & mask_c            # the trail's pixels in the real image's mask
+        mask_c = clean_mask(mask_c & ~drop)
+        trails.append(n_line)
+    labels, comps, t = find_components(vis_seg, mask_c, sigma, trails, sat)
     if t == 0:
         return None, None
-    T = comps[t]
-    yy, xx = np.indices(vis.shape)
-
-    # ---- trails touching or crossing sources: their pixels get a label of
-    # their own (left out symmetrically, like any companion). A target that
-    # is mostly trail is not measured. ----
-    Yt, Xt = np.nonzero(labels == t)
-    if len(Yt) >= 20:
-        ev = np.linalg.eigvalsh(np.cov(np.vstack([Yt, Xt]).astype(float)))
-        if ev[1] > 0 and np.sqrt(max(ev[0], 0) / ev[1]) < TRAIL_Q_MAX and 4 * np.sqrt(ev[1]) >= TRAIL_MIN_LEN:
-            return None, None                   # the target itself is a trail piece
-    line, n_line = trail_lines(vis, mask_c, sigma)
+    # A cutout centred on a trail: no source of its own at the centre.
+    if _trail_shaped(labels == t) or (n_line and np.hypot(yy[labels == t] - H0 // 2,
+                                                         xx[labels == t] - W0 // 2).min() > TRAIL_CENTRE_TOL):
+        return None, None
     if n_line:
-        n_before = T['npix']
-        labels[line & (labels > 0)] = labels.max() + 1
-        split_detached(labels, t, T)
-        if (labels == t).sum() < 0.5 * n_before:
-            return None, None
+        # All the trail's pixels (also those that left the mask, which still
+        # hold the trail's light in the real image) are left out.
+        labels[trail_px] = labels.max() + 1
         _remeasure(vis, labels, comps, yy, xx)
-        T = comps[t]
-        trails.append(n_line)
+        if t not in comps:
+            return None, None
+    T = comps[t]
 
     # ---- is the target itself a star? Very bright, compact (half-light radius
     # within 3 PSF FWHM, which keeps out galaxies with a saturated nucleus),
